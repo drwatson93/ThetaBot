@@ -70,17 +70,9 @@ def earnings_blackout(
 
 
 def _select_earnings_tool(tools: list[str]) -> str | None:
-    """Pick the get_earnings_results-style tool from a probed MCP tool list (else None)."""
-    lowered = {t.lower(): t for t in tools}
-    for pref in ("get_earnings_results", "earnings_results"):
-        if pref in tools:
-            return pref
-    for low, orig in lowered.items():
-        if "earnings" in low and "result" in low:
-            return orig
-    for low, orig in lowered.items():
-        if "earnings" in low:
-            return orig
+    """The earnings read, or None. Exact name only — no substring fallback."""
+    if "get_earnings_results" in tools:
+        return "get_earnings_results"
     return None
 
 
@@ -88,7 +80,7 @@ class BrokerEarningsProvider:
     """Reads next earnings per symbol by REUSING an already-connected RH MCP broker's OAuth
     session — the durable single-auth-path source. The broker's connect() probe already exposes
     the earnings tools, so this needs no second connection and no legacy ROBINHOOD_MCP_TOKEN. It
-    delegates to the broker's ``_call_tool`` (which serializes on the shared OAuth provider/lock,
+    delegates to the broker's ``_read`` (which serializes on the shared OAuth provider/lock,
     so it never races the refresh-token rotation). Fail-open: missing tool / call error → None."""
 
     def __init__(self, broker: object, tool: str | None = None):
@@ -97,7 +89,7 @@ class BrokerEarningsProvider:
         self._cache: dict[tuple[str, date], date | None] = {}
 
     async def next_earnings(self, symbol: str) -> date | None:
-        call = getattr(self._broker, "_call_tool", None)
+        call = getattr(self._broker, "_read", None)
         if not self._tool or not callable(call):
             return None
         today = utcnow().date()
@@ -143,12 +135,10 @@ class RHEarningsProvider:
         if self._tool:
             return self._tool
         names = [t.name for t in (await session.list_tools()).tools]
-        for pref in ("get_earnings_results", "earnings_results"):
-            if pref in names:
-                self._tool = pref
-                return pref
-        self._tool = next((n for n in names if "earnings" in n.lower()), None)
-        return self._tool
+        if "get_earnings_results" in names:
+            self._tool = "get_earnings_results"
+            return self._tool
+        return None
 
     async def next_earnings(self, symbol: str) -> date | None:
         if not self._token:
@@ -195,7 +185,7 @@ def build_earnings_provider(settings: Settings, broker: object | None = None) ->
     # (1) Preferred: the live broker already exposes the earnings tools over OAuth.
     if broker is not None and getattr(broker, "_connected", False):
         tool = _select_earnings_tool(list(getattr(broker, "_tools", None) or []))
-        if tool and callable(getattr(broker, "_call_tool", None)):
+        if tool and callable(getattr(broker, "_read", None)):
             log.info("earnings_gate: using the connected broker's OAuth session (tool=%s).", tool)
             return BrokerEarningsProvider(broker, tool)
     try:

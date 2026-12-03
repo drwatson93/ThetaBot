@@ -340,7 +340,7 @@ def test_robinhood_get_underlying_price_uses_equity_last():
     from agentic.marketdata.robinhood_md import RobinhoodMarketData
 
     class _Broker:
-        async def _call_tool(self, tool, args):
+        async def _read(self, tool, args):
             assert tool == "get_equity_quotes" and args == {"symbols": ["MSFT"]}
             return {"data": {"results": [{"quote": {
                 "last_trade_price": "412.10", "bid_price": "412.00", "ask_price": "412.20",

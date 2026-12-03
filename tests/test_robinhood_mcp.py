@@ -1,9 +1,8 @@
 """RobinhoodMCPBroker mapping seams (pinned against live RH MCP schemas, 2026-06-18).
 
-These cover the pure, fully-verifiable pieces: order-arg shape, OCC construction, ref_id
-determinism, data-envelope unwrapping, position mapping (record + enriched instrument), and
-the account_number capability gate. The two TODO(verify-live) spots — exact position-record
-field names and placed-order response fields — are best-effort and not asserted strictly.
+These cover OCC construction, data-envelope unwrapping, position mapping (record +
+enriched instrument), and the account reads. Position-record field names are
+best-effort and not asserted strictly.
 """
 from datetime import date
 
@@ -11,13 +10,11 @@ import pytest
 
 from agentic.brokers.robinhood_mcp import RobinhoodMCPBroker
 from agentic.domain.enums import Direction, OptionType, Strategy
-from agentic.domain.models import Order
 
 
 def _broker(account_number="1234567890", settings=None):
     from agentic.config import Settings
-    # Adapter tests that place an order must be live-armed; the broker-layer
-    # guard refuses paper / unset settings.
+    # Reads still go through the hard lock. Live settings do not open a write path.
     if settings is None:
         settings = Settings(mode="live", i_understand_live_trading=True)
     return RobinhoodMCPBroker(account_number=account_number, settings=settings)
@@ -46,7 +43,6 @@ def test_iter_records_unwraps_data_envelope():
 
 
 def test_list_positions_args_filters_short_open():
-    args = _broker()._build_close_order_args  # noqa: F841 (touch to ensure import ok)
     a = _broker()._list_positions_args()
     assert a == {"account_number": "1234567890", "nonzero": True, "type": "short"}
 
@@ -103,7 +99,7 @@ async def test_get_buying_power_reads_nested_field_and_account_value(monkeypatch
     async def fake_call(name, args):
         return portfolio
 
-    monkeypatch.setattr(b, "_call_tool", fake_call)
+    monkeypatch.setattr(b, "_read", fake_call)
     assert await b.get_buying_power() == 1500.0       # nested buying_power.buying_power
     assert await b.get_account_value() == 1500.0      # top-level total_value
 
@@ -116,7 +112,7 @@ async def test_get_buying_power_falls_back_to_scalar_and_cash(monkeypatch):
     async def flat(name, args):
         return {"data": {"buying_power": "2200.50", "cash": "2200.50"}}   # scalar shape
 
-    monkeypatch.setattr(b, "_call_tool", flat)
+    monkeypatch.setattr(b, "_read", flat)
     assert await b.get_buying_power() == 2200.5
 
 
@@ -192,62 +188,10 @@ async def test_oauth_sessions_serialized_and_provider_reused(monkeypatch):
     assert all(r == {"ok": "get_accounts"} for r in results)
 
 
-# --- order fill-tracking: capture broker_order_id + fill state from the real RH shapes ----------
-# RH's place_option_order response doesn't reliably carry the created order's id, so submits were
-# stuck PENDING with broker_order_id=None -> the fill poll timed out and marked real fills FAILED.
-# These cover the real get_option_orders record shape (verified live 2026-08-14) and the confirm
-# fallback.
-
-from agentic.domain.enums import OrderStatus  # noqa: E402
-
-
-def _order(**kw):
-    base = dict(decision_id="d", position_id="p", occ_symbol="SMR260821P00009000",
-                quantity=1, limit_price=0.14, is_paper=False, option_id="opt9",
-                client_order_id="close-1")
-    base.update(kw)
-    return Order(**base)
-
-
-def _rh_order(oid, effect, *, state="filled", created="2026-08-13T14:23:29Z", option_id="opt9"):
-    return {"id": oid, "state": state, "price": "0.14000000", "processed_quantity": "1.00000",
-            "pending_quantity": "0.00000", "chain_symbol": "SMR", "created_at": created,
-            "legs": [{"option_id": option_id, "side": "buy", "position_effect": effect}]}
-
-
-def test_apply_status_reads_processed_quantity_and_state():
-    out = _broker()._apply_order_status(_order(), _rh_order("6a7dd361", "close"))
-    assert out.broker_order_id == "6a7dd361"
-    assert out.status == OrderStatus.FILLED
-    assert out.filled_qty == 1            # from processed_quantity, not filled_quantity
-    assert out.avg_fill_price == 0.14
-
-
-def test_match_order_record_by_id():
-    raw = {"data": {"results": [{"id": "a"}, {"id": "b"}]}}
-    assert RobinhoodMCPBroker._match_order_record(raw, "b") == {"id": "b"}
-    assert RobinhoodMCPBroker._match_order_record(raw, "zzz") == {}
 
 
 
 
-
-
-@pytest.mark.asyncio
-async def test_get_order_matches_by_id_from_list(monkeypatch):
-    b = _broker()
-    b._roles = {"get_option_order": "get_option_orders"}
-    orders = {"data": {"results": [
-        {"id": "aaa", "state": "unconfirmed", "processed_quantity": "0.00000"},
-        _rh_order("bbb", "close"),
-    ]}}
-
-    async def fake(name, args):
-        return orders
-
-    monkeypatch.setattr(b, "_call_tool", fake)
-    out = await b.get_order(_order(broker_order_id="bbb"))
-    assert out.status == OrderStatus.FILLED and out.filled_qty == 1
 
 
 # --- multi-account reads (advisory calculator; read-only) ----------------------------------------
@@ -265,7 +209,7 @@ async def test_list_accounts_parses_nested_accounts(monkeypatch):
             {"account_number": "A2", "agentic_allowed": False, "brokerage_account_type": "ira_roth"},
         ]}}
 
-    monkeypatch.setattr(b, "_call_tool", fake)
+    monkeypatch.setattr(b, "_read", fake)
     accts = await b.list_accounts()
     assert [a["account_number"] for a in accts] == ["A1", "A2"]
     assert accts[0]["agentic_allowed"] is True
@@ -289,7 +233,7 @@ async def test_reads_use_account_override(monkeypatch):
         seen.append((name, args.get("account_number")))
         return {"data": {"results": [], "buying_power": "0"}}
 
-    monkeypatch.setattr(b, "_call_tool", fake)
+    monkeypatch.setattr(b, "_read", fake)
     await b.get_equity_positions("OTHER1")
     await b.get_buying_power("OTHER2")
     assert ("get_equity_positions", "OTHER1") in seen
@@ -312,7 +256,7 @@ def test_get_index_quote_resolves_and_parses(monkeypatch):
             return {"data": {"quotes": [{"value": "18.75", "state": "active"}]}}
         raise AssertionError(name)
 
-    monkeypatch.setattr(b, "_call_tool", fake_call)
+    monkeypatch.setattr(b, "_read", fake_call)
     val = asyncio.run(b.get_index_quote("VIX"))
     assert val == 18.75
     assert b._index_ids["VIX"] == "vix-id-123"          # id cached

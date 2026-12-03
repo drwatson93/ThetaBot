@@ -7,8 +7,8 @@ Built for a slow (7-14 DTE) wheel: narrow queries keep RH call volume modest —
 expirations, out-of-the-money strikes, batched quotes — with a short per-underlying cache and
 exponential backoff on transient (429 / 502) errors. A full one-name CSP screen is ~7 RH calls.
 
-It reuses the RobinhoodMCPBroker's ``_call_tool`` / ``_iter_records`` (and thus its single OAuth
-session), so option and equity data ride the same authenticated, serialized channel as trading.
+It reuses the RobinhoodMCPBroker's ``_read`` / ``_iter_records`` (and thus its single OAuth
+session), so option and equity data ride the same authenticated, serialized channel.
 """
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ class RobinhoodMarketData(MarketDataProvider):
         delay = 0.6
         for attempt in range(retries + 1):
             try:
-                return await self._b._call_tool(tool, args)
+                return await self._b._read(tool, args)
             except Exception as exc:  # noqa: BLE001 — market data is best-effort; never crash a scan
                 msg = str(exc).lower()
                 transient = any(s in msg for s in ("429", "502", "503", "timeout", "reset", "temporarily"))

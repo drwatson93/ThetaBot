@@ -930,7 +930,7 @@ async def test_account_lookup_connect_error_is_retried_not_blank(monkeypatch):
             ]}}
         return {"data": {"positions": []}}
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     assert await fetch_broker_positions(broker) == []
     assert calls.count("get_accounts") == 2
     assert len(slept) == 1
@@ -948,7 +948,7 @@ async def test_account_lookup_connect_error_is_not_reported_as_blank(monkeypatch
     async def fake(name, args):
         raise _empty_connect_group()
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     with pytest.raises(LiveBookError) as ei:
         await fetch_broker_positions(broker)
     text = str(ei.value)
@@ -973,7 +973,7 @@ async def test_ambiguous_account_stays_blank_without_retry(monkeypatch):
             {"account_number": "ACCT-OTH", "agentic_allowed": False},
         ]}}
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     with pytest.raises(LiveBookError, match="^blank account$"):
         await fetch_broker_positions(broker)
     assert calls == ["get_accounts"]

@@ -191,22 +191,15 @@ def merge_financials(profile: CompanyProfile, payload: Any) -> CompanyProfile:
     return profile
 
 
-def _select_tool(tools: list[str], *prefs: str, contains: tuple[str, ...] = ()) -> str | None:
-    """Pick a tool from a probed MCP tool list: exact preference first, then substring match."""
-    for pref in prefs:
-        if pref in tools:
-            return pref
-    lowered = {t.lower(): t for t in tools}
-    for low, orig in lowered.items():
-        if all(sub in low for sub in contains):
-            return orig
-    return None
+def _exact_tool(tools: list[str], name: str) -> str | None:
+    """The named tool when the probe listed it. No substring match."""
+    return name if name in tools else None
 
 
 class BrokerCompanyDataProvider:
     """Reads per-symbol fundamentals by REUSING an already-connected RH MCP broker's OAuth session.
 
-    Delegates to the broker's ``_call_tool`` (serialized on the shared OAuth lock, so it never races
+    Delegates to the broker's ``_read`` (serialized on the shared OAuth lock, so it never races
     token rotation), exactly like ``BrokerEarningsProvider``. Per-(symbol, day) cache — fundamentals
     move slowly, so one fetch per name per day is plenty. Fail-open: missing tool / error → None."""
 
@@ -214,15 +207,12 @@ class BrokerCompanyDataProvider:
                  financials_tool: str | None = None):
         tools = list(getattr(broker, "_tools", None) or [])
         self._broker = broker
-        self._fund_tool = fundamentals_tool or _select_tool(
-            tools, "get_equity_fundamentals", "equity_fundamentals",
-            contains=("fundamental",))
-        self._fin_tool = financials_tool or _select_tool(
-            tools, "get_financials", "financials", contains=("financ",))
+        self._fund_tool = fundamentals_tool or _exact_tool(tools, "get_equity_fundamentals")
+        self._fin_tool = financials_tool or _exact_tool(tools, "get_financials")
         self._cache: dict[tuple[str, date], CompanyProfile | None] = {}
 
     async def profile(self, symbol: str) -> CompanyProfile | None:
-        call = getattr(self._broker, "_call_tool", None)
+        call = getattr(self._broker, "_read", None)
         if not callable(call) or not self._fund_tool:
             return None
         today = utcnow().date()
@@ -289,9 +279,8 @@ def build_company_data(settings: Settings, broker: object | None = None) -> Comp
     base: CompanyDataProvider = NullCompanyDataProvider()
     if broker is not None and getattr(broker, "_connected", False):
         tools = list(getattr(broker, "_tools", None) or [])
-        fund_tool = _select_tool(tools, "get_equity_fundamentals", "equity_fundamentals",
-                                 contains=("fundamental",))
-        if fund_tool and callable(getattr(broker, "_call_tool", None)):
+        fund_tool = _exact_tool(tools, "get_equity_fundamentals")
+        if fund_tool and callable(getattr(broker, "_read", None)):
             log.info("quality_scoring: using the connected broker's OAuth session (tool=%s).", fund_tool)
             base = BrokerCompanyDataProvider(broker, fund_tool)
     # Optional SEC EDGAR enrichment (FCF / gross profitability / insider buys).

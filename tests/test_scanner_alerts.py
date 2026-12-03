@@ -468,7 +468,7 @@ async def test_main_wiring_reads_robinhood_holdings(tmp_path, _open, monkeypatch
         return {"results": []}
 
     monkeypatch.setattr(RobinhoodMCPBroker, "connect", fake_connect)
-    monkeypatch.setattr(RobinhoodMCPBroker, "_call_tool", fake_call)
+    monkeypatch.setattr(RobinhoodMCPBroker, "_read", fake_call)
     settings = Settings(
         mode="paper", broker="paper", market_data="robinhood",
         robinhood={"account_number": "ACCT-AAA"},
@@ -512,7 +512,7 @@ async def test_main_wiring_reads_robinhood_holdings(tmp_path, _open, monkeypatch
         raise AssertionError(f"read a disconnected session via {name}")
 
     monkeypatch.setattr(RobinhoodMCPBroker, "connect", disconnected)
-    monkeypatch.setattr(RobinhoodMCPBroker, "_call_tool", refuse)
+    monkeypatch.setattr(RobinhoodMCPBroker, "_read", refuse)
     down_db = Database(tmp_path / "down.db")
     down_audit = AuditStore(down_db)
     down_broker, down_data, down_session = await connect_brokers(settings)

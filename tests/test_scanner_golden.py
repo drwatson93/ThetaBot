@@ -330,10 +330,11 @@ def _is_guard_call(node: ast.AST) -> bool:
 
 
 def test_orders_hard_disabled_stays_true():
-    """The module stores the lock once, as True, and _call_tool still asks the guard.
+    """The module stores the lock once, as True, and _read still asks the guard.
 
     A later `if` or function that assigns False, a guard that only names one write
-    tool, or a _call_tool that no longer calls the guard all fail this test.
+    tool, or a _read that no longer calls the guard all fail this test.
+    ``_call_tool`` may only forward to ``_read``.
     """
     tree = ast.parse(_LOCK_SOURCE.read_text(encoding="utf-8"))
     stores = _orders_lock_stores(tree)
@@ -348,7 +349,7 @@ def test_orders_hard_disabled_stays_true():
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "RobinhoodMCPBroker"
         for item in node.body
-        if isinstance(item, ast.AsyncFunctionDef) and item.name == "_call_tool"
+        if isinstance(item, ast.AsyncFunctionDef) and item.name == "_read"
     ]
     assert len(methods) == 1
     method = methods[0]
@@ -362,6 +363,25 @@ def test_orders_hard_disabled_stays_true():
         call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == tool_param
         for call in direct_calls
     )
+    aliases = [
+        item
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "RobinhoodMCPBroker"
+        for item in node.body
+        if isinstance(item, ast.AsyncFunctionDef) and item.name == "_call_tool"
+    ]
+    assert len(aliases) == 1
+    forwarded = [
+        call for call in ast.walk(aliases[0])
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute) and call.func.attr == "_read"
+    ]
+    session_calls = [
+        call for call in ast.walk(aliases[0])
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute) and call.func.attr == "call_tool"
+    ]
+    assert forwarded and not session_calls
 
     assert ORDERS_HARD_DISABLED is True
     for name in _BLOCKED_TOOLS:

@@ -5,10 +5,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agentic.brokers.factory import build_paper_runtime
-from agentic.brokers.robinhood_mcp import RobinhoodMCPBroker, RobinhoodWriteBlocked
+from agentic.brokers.robinhood_mcp import RobinhoodMCPBroker
 from agentic.config import Settings, load_config, resolve_config_path
 from agentic.domain.enums import OrderStatus
-from agentic.domain.models import EntryDecision, Order
 from agentic.main import build_market_data
 from agentic.marketdata.base import PaperMarketData
 from agentic.marketdata.quote import OptionContractQuote
@@ -47,13 +46,8 @@ async def test_paper_runtime_uses_rh_data_and_paper_execution(monkeypatch):
     md = build_market_data(settings, data_b)
     assert isinstance(md, RobinhoodMarketData)
     assert md.is_realtime is True
-    order = Order(
-        decision_id="d", position_id="p", occ_symbol="F260724P00014000",
-        option_id="oid", quantity=1, limit_price=0.14, is_paper=False,
-        client_order_id="must-not-place",
-    )
-    with pytest.raises(RobinhoodWriteBlocked):
-        await data_b.submit_open_order(order)
+    with pytest.raises(AttributeError):
+        data_b.submit_open_order
 
 
 @pytest.mark.asyncio
