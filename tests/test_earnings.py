@@ -1,4 +1,5 @@
 """Earnings gate: payload parsing, blackout math, fail-open construction, scanner skip."""
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 
 import pytest
@@ -7,9 +8,11 @@ from agentic.config import Settings
 from agentic.domain.models import utcnow
 import json
 
+from agentic.brokers.robinhood_mcp import RobinhoodWriteBlocked, assert_mcp_tool_allowed
 from agentic.marketdata.earnings import (
     BrokerEarningsProvider,
     NullEarningsProvider,
+    RHEarningsProvider,
     build_earnings_provider,
     earnings_blackout,
     parse_next_earnings,
@@ -68,7 +71,7 @@ def test_build_provider_failopen():
 # --- BrokerEarningsProvider (reuse the broker's OAuth session) -----------------------------------
 
 class _FakeBroker:
-    """Minimal stand-in for RobinhoodMCPBroker: a probed tool list + a _call_tool that returns a
+    """Minimal stand-in for RobinhoodMCPBroker: a probed tool list + a _read that returns a
     canned payload (dict or JSON text) or raises."""
     def __init__(self, tools, *, payload=None, raise_exc=None, connected=True):
         self._connected = connected
@@ -136,6 +139,34 @@ def test_build_skips_unconnected_broker():
     broker = _FakeBroker(["get_earnings_results"], connected=False)
     assert isinstance(build_earnings_provider(Settings(entry={"earnings_gate": True}), broker),
                       NullEarningsProvider)
+
+
+@pytest.mark.asyncio
+async def test_legacy_provider_rejects_write_before_session(monkeypatch):
+    """A write name is refused before the legacy client opens a session.
+
+    ``assert_mcp_tool_allowed`` returns immediately when the lock is patched off.
+    The earnings path uses the exact-name check, which has no flag branch.
+    """
+    import agentic.brokers.robinhood_mcp as rh
+
+    monkeypatch.setattr(rh, "ORDERS_HARD_DISABLED", False)
+    assert_mcp_tool_allowed("place_option_order")
+    opened = {"n": 0}
+
+    @asynccontextmanager
+    async def forbidden():
+        opened["n"] += 1
+        raise AssertionError("session opened")
+        yield  # pragma: no cover
+
+    provider = RHEarningsProvider()
+    provider._token = "synthetic-token"
+    provider._tool = "place_option_order"
+    monkeypatch.setattr(provider, "_session", forbidden)
+    with pytest.raises(RobinhoodWriteBlocked):
+        await provider.next_earnings("BULL")
+    assert opened["n"] == 0
 
 
 # --- scanner integration ------------------------------------------------------------------------

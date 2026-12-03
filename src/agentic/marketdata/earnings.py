@@ -148,6 +148,12 @@ class RHEarningsProvider:
         if key in self._cache:
             return self._cache[key]
 
+        from ..brokers.robinhood_mcp import RobinhoodWriteBlocked, require_read_only_tool
+
+        # Exact name only, before a session exists. No orders-flag branch.
+        tool_name = self._tool or "get_earnings_results"
+        require_read_only_tool(tool_name)
+
         val: date | None = None
         try:
             async with self._session() as session:
@@ -155,8 +161,7 @@ class RHEarningsProvider:
                 if tool is None:
                     self._cache[key] = None
                     return None
-                from ..brokers.robinhood_mcp import assert_mcp_tool_allowed
-                assert_mcp_tool_allowed(tool)
+                require_read_only_tool(tool)
                 res = await session.call_tool(tool, arguments={"symbol": symbol.upper()})
                 raw = getattr(res, "structuredContent", None)
                 if raw is None:
@@ -165,6 +170,8 @@ class RHEarningsProvider:
                 data = raw.get("data", raw) if isinstance(raw, dict) else {}
                 results = data.get("results", []) if isinstance(data, dict) else []
                 val = parse_next_earnings(results, today)
+        except RobinhoodWriteBlocked:
+            raise
         except Exception as exc:  # noqa: BLE001 — earnings is advisory; never break the scan
             log.warning("Earnings lookup failed for %s: %s", symbol, exc)
             val = None
