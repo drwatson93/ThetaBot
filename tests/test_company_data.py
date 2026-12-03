@@ -103,7 +103,7 @@ class _FakeBroker:
         self._raise = raise_exc
         self.calls: list[tuple[str, dict]] = []
 
-    async def _call_tool(self, name, arguments):
+    async def _read(self, name, arguments):
         self.calls.append((name, arguments))
         if self._raise is not None:
             raise self._raise
@@ -150,7 +150,7 @@ async def test_broker_provider_failopen_on_error():
 async def test_broker_provider_financials_error_keeps_fundamentals():
     # fundamentals ok, financials tool raises -> we keep the fundamentals-only profile
     class _B(_FakeBroker):
-        async def _call_tool(self, name, arguments):
+        async def _read(self, name, arguments):
             self.calls.append((name, arguments))
             if "financ" in name:
                 raise RuntimeError("fin boom")

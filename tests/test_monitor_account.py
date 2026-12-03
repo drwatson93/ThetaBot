@@ -98,7 +98,7 @@ async def test_monitor_sends_resolved_account_to_get_option_positions(tmp_path, 
             ]}}
         return {"data": {"positions": []}}
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     monitor, _audit, _settings = _monitor(tmp_path, broker)
     with caplog.at_level(logging.INFO, logger="agentic.brokers.rh_mcp"):
         assert await monitor.run_once() == 0
@@ -129,7 +129,7 @@ async def test_missing_account_logs_once_and_skips_the_tool(monkeypatch, caplog,
             {"account_number": "ACCT-BBB", "agentic_allowed": False},
         ]}}
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     monitor, audit, settings = _monitor(tmp_path, broker)
     with caplog.at_level(logging.WARNING, logger="agentic.brokers.rh_mcp"):
         with pytest.raises(LiveBookError):

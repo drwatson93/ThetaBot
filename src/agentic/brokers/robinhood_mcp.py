@@ -1,40 +1,19 @@
-"""Robinhood agentic MCP broker (primary execution path).
+"""Robinhood agentic MCP broker, read-only.
 
-The app acts as an MCP *client* against https://agent.robinhood.com/mcp/trading.
+The app is an MCP client of https://agent.robinhood.com/mcp/trading. This adapter
+reads accounts, positions, portfolio, and index levels. It does not place, cancel,
+review, replace, or exercise orders.
 
-Per Robinhood's "Trading with your agent" docs the agent can place **long equities and
-options orders** and exposes option tools to *load chains/contracts, get quotes, and
-view/review/place/cancel options orders*. This adapter targets those tools. The exact
-tool *names* and request/response *shapes* are not pinned in public docs, so:
+``connect()`` calls ``list_tools()`` once and maps a few logical roles to tool names
+by exact name. Market data, earnings, and company data call ``_read`` with a name
+from ``READ_ONLY_MCP_TOOLS``. A name outside that set never opens a session.
 
-  * ``connect()`` calls ``list_tools()`` once and resolves a small set of logical
-    **roles** (list_positions, place_option_order, get_option_order, cancel_option_order,
-    review_option_order, option_instruments) to concrete tool names via substring
-    heuristics — this is Task #1.
-  * The mapping/parsing seams below were pinned against the live RH MCP tool schemas
-    (probed 2026-06-18). Confirmed real shapes: every options tool requires
-    ``account_number``; orders are placed as ``legs:[{option_id, side, position_effect}]``
-    with ``type``/``price`` (strings) and a UUID ``ref_id`` idempotency key; responses are
-    wrapped ``{"data": {...}, "guide": ...}``. Two spots remain inference until a real RH
-    short position / placed order can be observed (paper-soak uses the paper broker, not
-    this path) and are marked ``TODO(verify-live)``: the exact ``get_option_positions``
-    *record* field names, and the placed-order response state fields.
+Session model: a fresh MCP session per call. Under OAuth the sessions share one
+provider and a lock. Robinhood rotates the refresh token on each use, so concurrent
+refreshes would invalidate each other.
 
-Session model: we open a fresh MCP session **per call** rather than holding one open for
-the process lifetime. Broker calls are infrequent (one ``get_open_positions`` per ~60s
-cycle; order calls are rare), so per-call sessions avoid stale-connection bugs at a
-negligible latency cost. Under OAuth the sessions share ONE provider and are serialized by a
-lock — Robinhood rotates the refresh token on each use, so concurrent refreshes would
-invalidate each other and force a manual re-login. Quotes come from the market-data provider,
-not the broker.
-
-Requires the 'mcp' extra (``pip install -e .[mcp]``) and ROBINHOOD_MCP_TOKEN.
-
-IMPORTANT — closing shorts: this platform only ever *closes* short premium (covered
-calls / cash-secured puts). Closing a short = **buy-to-close**: a BUY order carrying a
-``close`` position-effect. The docs' "long options orders" wording refers to buy-side
-orders, which buy-to-close is; the ``review_option_order`` (dry-run) tool is the
-definitive check that a close on a short is accepted before we ever arm live.
+Requires the 'mcp' extra (``pip install -e .[mcp]``) and a Robinhood login
+(``data/rh_oauth.json`` or ROBINHOOD_MCP_TOKEN).
 """
 from __future__ import annotations
 
@@ -47,7 +26,7 @@ from typing import Any
 
 from ..config import get_secret
 from ..domain.enums import Direction, OptionType, PositionStatus, Strategy
-from ..domain.models import EquityHolding, Order, Position
+from ..domain.models import EquityHolding, Position
 from ..errors import is_transient_connect_error
 from .base import BrokerCapabilities, ExecutionBroker
 
@@ -63,8 +42,10 @@ MCP_URL = "https://agent.robinhood.com/mcp/trading"
 
 # HARD LOCK. Not read from config.yaml, env, the dashboard, mode, or
 # i_understand_live_trading. The only way to turn this off is to edit this file
-# and redeploy. When True, _call_tool refuses every MCP tool that is not on
-# READ_ONLY_MCP_TOOLS — including unknown / newly added write tools.
+# and redeploy. When True, assert_mcp_tool_allowed refuses every MCP tool that
+# is not on READ_ONLY_MCP_TOOLS — including unknown / newly added write tools.
+# _read calls that guard first, then rejects any name outside the same set with
+# no off switch.
 ORDERS_HARD_DISABLED = True
 REAL_ORDERS_LOCK_LABEL = "Real orders: HARD DISABLED in code"
 
@@ -73,60 +54,23 @@ class RobinhoodWriteBlocked(RuntimeError):
     """Raised when ORDERS_HARD_DISABLED refuses a non-read Robinhood MCP tool."""
 
 
-# Official Robinhood agentic MCP tools that only read. Unknown names are denied.
+# Exact tool names this adapter may read. Unknown names are denied. There is no
+# substring match: a positions or history tool must not satisfy an order role.
 READ_ONLY_MCP_TOOLS: frozenset[str] = frozenset({
     "get_accounts",
-    "get_alert_log",
-    "get_alerts",
-    "get_crypto_account_onboarding_info",
-    "get_crypto_orders",
-    "get_crypto_positions",
-    "get_crypto_quotes",
-    "get_currency_pairs",
-    "get_earnings_calendar",
     "get_earnings_results",
-    "get_equity_analyst_ratings",
     "get_equity_fundamentals",
     "get_equity_historicals",
-    "get_equity_orders",
     "get_equity_positions",
-    "get_equity_price_book",
     "get_equity_quotes",
-    "get_equity_tax_lots",
-    "get_equity_technical_indicators",
-    "get_equity_tradability",
     "get_financials",
-    "get_index_historicals",
     "get_index_quotes",
     "get_indexes",
-    "get_limited_margin_upgrade_info",
     "get_option_chains",
-    "get_option_historicals",
     "get_option_instruments",
-    "get_option_level_upgrade_info",
-    "get_option_orders",
     "get_option_positions",
     "get_option_quotes",
-    "get_option_watchlist",
-    "get_pnl_trade_history",
-    "get_politician_trades",
-    "get_popular_watchlists",
     "get_portfolio",
-    "get_realized_pnl",
-    "get_scanner_datapoints",
-    "get_scanner_filter_specs",
-    "get_scans",
-    "get_sec_filing",
-    "get_sec_filing_facts",
-    "get_sec_filing_facts_catalog",
-    "get_sec_filing_index",
-    "get_watchlist_items",
-    "get_watchlists",
-    "search",
-    # Aliases the bot may resolve via substring matching.
-    "earnings_results",
-    "equity_fundamentals",
-    "financials",
 })
 
 
@@ -149,25 +93,13 @@ def assert_mcp_tool_allowed(name: str) -> None:
     )
 
 
-# Logical role -> ordered substring hints used to resolve a concrete tool name from the
-# probe. First tool whose lower-cased name contains ALL hints in any one tuple wins.
-# Multiple tuples per role = alternative naming schemes to try in priority order.
-_ROLE_HINTS: dict[str, tuple[tuple[str, ...], ...]] = {
-    "list_positions": (("option", "position"), ("options", "position"), ("position",)),
-    "place_option_order": (("option", "order", "place"), ("place", "option", "order"),
-                           ("option", "order")),
-    "review_option_order": (("option", "order", "review"), ("review", "option"),
-                            ("option", "simulate"), ("option", "preview")),
-    "get_option_order": (("option", "order", "get"), ("get", "option", "order"),
-                         ("option", "order", "status")),
-    "cancel_option_order": (("option", "order", "cancel"), ("cancel", "option", "order")),
-    "option_chain": (("option", "chain"),),
-    "option_instruments": (("option", "instrument"),),
-    "get_portfolio": (("portfolio",),),
-    "equity_positions": (("equity", "position"),),
-    "place_equity_order": (("equity", "order", "place"), ("place", "equity", "order")),
-    "review_equity_order": (("equity", "order", "review"), ("review", "equity", "order")),
-    "get_equity_orders": (("equity", "order", "get"), ("get", "equity", "order")),
+# Logical role -> exact MCP tool name. A tool is mapped only when list_tools
+# returned that name. Substring hints are intentionally absent.
+_EXACT_ROLES: dict[str, str] = {
+    "list_positions": "get_option_positions",
+    "option_instruments": "get_option_instruments",
+    "get_portfolio": "get_portfolio",
+    "equity_positions": "get_equity_positions",
 }
 
 class RobinhoodMCPBroker(ExecutionBroker):
@@ -189,8 +121,7 @@ class RobinhoodMCPBroker(ExecutionBroker):
         self._token = get_secret("ROBINHOOD_MCP_TOKEN")
         self._tools: list[str] = []
         self._tool_defs: dict[str, dict] = {}  # tool name -> {description, input_schema} (diagnostic)
-        self._roles: dict[str, str] = {}     # logical role -> resolved tool name
-        self._supports_options = False
+        self._roles: dict[str, str] = {}     # logical role -> exact tool name
         self._connected = False
         self._index_ids: dict[str, str] = {}  # index symbol -> instrument id (cached)
         # OAuth: ONE shared provider + a lock that serializes MCP sessions. Robinhood rotates the
@@ -240,23 +171,14 @@ class RobinhoodMCPBroker(ExecutionBroker):
         self._roles = self._resolve_roles(self._tools)
         # get_option_positions and get_portfolio both require account_number. A blank
         # config value is filled from get_accounts before the first read.
-        await self.ensure_account_number()
-        # We can place option closes only if an account is configured AND both a place and a
-        # positions tool resolved. Without account_number every RH options tool 400s, so this
-        # also doubles as a live-arming safety gate.
-        self._supports_options = bool(
-            self._account_number
-            and self._roles.get("place_option_order")
-            and self._roles.get("list_positions")
-        )
-        log.info(
-            "Robinhood MCP connected: %d tools, options_orders=%s",
-            len(self._tools), self._supports_options,
-        )
+        await self._ensure_account_number()
+        log.info("Robinhood MCP connected: %d tools, read_only=True", len(self._tools))
         log.info("Robinhood MCP tools: %s", ", ".join(sorted(self._tools)) or "(none)")
         log.info("Resolved tool roles: %s", self._roles or "(none)")
 
     def capabilities(self) -> BrokerCapabilities:
+        # Order flags stay false even when list_tools included order tools.
+        # /control/broker-status reads these fields and must not say the account can trade.
         if not self._connected:
             note = "Not connected (token/SDK missing or probe failed)"
         elif not self._account_number:
@@ -264,21 +186,20 @@ class RobinhoodMCPBroker(ExecutionBroker):
                 "Connected, but no Robinhood account is resolved. "
                 "Set robinhood.account_number. Position reads are skipped."
             )
-        elif not self._supports_options:
-            missing = [r for r in ("place_option_order", "list_positions") if r not in self._roles]
-            note = f"Connected; option tools NOT fully resolved (missing {missing}) — use fallback."
+        elif "list_positions" not in self._roles:
+            note = "Connected. Read-only. get_option_positions is not available."
         else:
-            note = f"Connected; option order tools resolved: {self._roles}"
+            note = "Connected. Read-only. Orders are hard-disabled."
         return BrokerCapabilities(
             name="robinhood_mcp",
-            supports_options_orders=self._supports_options,
+            supports_options_orders=False,
             is_paper=False,
-            supports_equity_orders=bool(self._account_number and "place_equity_order" in self._roles),
+            supports_equity_orders=False,
             notes=note,
         )
 
     # ------------------------------------------------------------------ reads
-    async def ensure_account_number(self, account_number: str | None = None) -> str:
+    async def _ensure_account_number(self, account_number: str | None = None) -> str:
         """Account number for a read that requires one.
 
         An explicit argument wins (multi-account calculator). Otherwise the configured
@@ -362,10 +283,10 @@ class RobinhoodMCPBroker(ExecutionBroker):
         if not role:
             log.debug("No list_positions tool resolved; returning [].")
             return []
-        acct = await self.ensure_account_number(account_number)
+        acct = await self._ensure_account_number(account_number)
         if not acct:
             return []
-        raw = await self._call_tool(role, self._list_positions_args(acct))
+        raw = await self._read(role, self._list_positions_args(acct))
         records = self._position_records(raw)
         # get_option_positions records carry option_id but NOT strike / call-put — enrich
         # those from get_option_instruments (one batched lookup by id).
@@ -395,22 +316,6 @@ class RobinhoodMCPBroker(ExecutionBroker):
         self._log_position_poll(acct, raw, len(records), len(positions), drops)
         return positions
 
-    async def get_order(self, order: Order) -> Order:
-        role = self._roles.get("get_option_order")
-        if not role or not order.broker_order_id:
-            return order
-        # get_option_orders is a LIST tool; fetch recent orders (a per-id filter isn't confirmed
-        # supported) and match our order by id, so the fill poll reads the RIGHT order's state.
-        acct = await self.ensure_account_number()
-        if not acct:
-            log.warning(
-                "Skipping get_option_orders: account_number is required and unresolved."
-            )
-            return order
-        raw = await self._call_tool(role, {"account_number": acct})
-        rec = self._match_order_record(raw, order.broker_order_id)
-        return self._apply_order_status(order, rec) if rec else order
-
     async def get_index_quote(self, symbol: str) -> float | None:
         """Current level of a market index (e.g. 'VIX'), or None if unavailable. Resolves the
         symbol to its instrument id via get_indexes (cached), then get_index_quotes. Best-effort:
@@ -420,7 +325,7 @@ class RobinhoodMCPBroker(ExecutionBroker):
         try:
             iid = self._index_ids.get(symbol.upper())
             if iid is None:
-                raw = await self._call_tool("get_indexes", {})
+                raw = await self._read("get_indexes", {})
                 for rec in self._iter_records(raw):
                     for idx in (rec.get("indexes") or []):
                         sym, i = idx.get("symbol"), idx.get("id")
@@ -429,7 +334,7 @@ class RobinhoodMCPBroker(ExecutionBroker):
                 iid = self._index_ids.get(symbol.upper())
             if not iid:
                 return None
-            raw = await self._call_tool("get_index_quotes", {"instrument_ids": [iid]})
+            raw = await self._read("get_index_quotes", {"instrument_ids": [iid]})
             for rec in self._iter_records(raw):
                 for q in (rec.get("quotes") or ([rec] if isinstance(rec, dict) else [])):
                     if not isinstance(q, dict):
@@ -457,10 +362,10 @@ class RobinhoodMCPBroker(ExecutionBroker):
         role = self._roles.get("get_portfolio")
         if not role:
             return 0.0
-        acct = await self.ensure_account_number(account_number)
+        acct = await self._ensure_account_number(account_number)
         if not acct:
             return 0.0
-        raw = await self._call_tool(role, {"account_number": acct})
+        raw = await self._read(role, {"account_number": acct})
         rec = self._first_record(raw)
         bp = rec.get("buying_power")
         if isinstance(bp, dict):  # nested: {"buying_power": "1500.0000", ...}
@@ -491,10 +396,10 @@ class RobinhoodMCPBroker(ExecutionBroker):
         role = self._roles.get("equity_positions")
         if not role:
             return []
-        acct = await self.ensure_account_number(account_number)
+        acct = await self._ensure_account_number(account_number)
         if not acct:
             return []
-        raw = await self._call_tool(role, {"account_number": acct})
+        raw = await self._read(role, {"account_number": acct})
         out: list[EquityHolding] = []
         for rec in self._iter_records(raw):
             sym = rec.get("symbol") or rec.get("ticker") or rec.get("chain_symbol")
@@ -527,10 +432,10 @@ class RobinhoodMCPBroker(ExecutionBroker):
         role = self._roles.get("get_portfolio")
         if not role:
             return 0.0
-        acct = await self.ensure_account_number(account_number)
+        acct = await self._ensure_account_number(account_number)
         if not acct:
             return 0.0
-        raw = await self._call_tool(role, {"account_number": acct})
+        raw = await self._read(role, {"account_number": acct})
         rec = self._first_record(raw)
         for k in keys:
             v = rec.get(k)
@@ -547,7 +452,7 @@ class RobinhoodMCPBroker(ExecutionBroker):
 
     async def _load_account_records(self) -> list[dict[str, Any]]:
         """``get_accounts`` rows. Raises on a tool or connect failure (no fail-open)."""
-        raw = await self._call_tool("get_accounts", {})
+        raw = await self._read("get_accounts", {})
         data = raw.get("data", raw) if isinstance(raw, dict) else {}
         accts = data.get("accounts") if isinstance(data, dict) else None
         return [a for a in (accts or []) if isinstance(a, dict)]
@@ -567,97 +472,6 @@ class RobinhoodMCPBroker(ExecutionBroker):
             log.warning("list_accounts failed: %s", _safe_failure(exc))
             return fallback
         return found or fallback
-
-    async def resolve_option_id(self, occ_symbol: str) -> str | None:
-        """Resolve an OCC symbol to the RH option-instrument UUID via get_option_instruments."""
-        from ..marketdata.alpaca_md import parse_occ_symbol
-        role = self._roles.get("option_instruments")
-        parsed = parse_occ_symbol(occ_symbol)
-        if not role or parsed is None:
-            return None
-        underlying, exp, opt_type, strike = parsed
-        raw = await self._call_tool(role, {
-            "chain_symbol": underlying,
-            "expiration_dates": exp.isoformat(),
-            "strike_price": f"{strike:.4f}",
-            "type": opt_type,
-            "tradability": "tradable",
-        })
-        rec = self._first_record(raw)
-        return str(rec.get("id")) if rec.get("id") else None
-
-    @staticmethod
-    def _parse_equity_order(rec: dict[str, Any]) -> dict[str, Any]:
-        state = str(rec.get("state") or rec.get("status") or "").lower()
-        qty = rec.get("cumulative_quantity") or rec.get("filled_quantity") or rec.get("processed_quantity") or rec.get("quantity")
-        px = rec.get("average_price") or rec.get("avg_fill_price") or rec.get("price")
-        try:
-            qty = float(qty) if qty is not None else None
-        except (TypeError, ValueError):
-            qty = None
-        try:
-            px = float(px) if px is not None else None
-        except (TypeError, ValueError):
-            px = None
-        dollars = rec.get("executed_notional") or rec.get("dollar_amount")
-        if isinstance(dollars, dict):
-            dollars = dollars.get("amount")
-        try:
-            dollars = float(dollars) if dollars is not None else ((qty or 0.0) * (px or 0.0) or None)
-        except (TypeError, ValueError):
-            dollars = None
-        status = {"filled": "filled", "partially_filled": "partial", "partial": "partial",
-                  "cancelled": "cancelled", "canceled": "cancelled", "rejected": "rejected",
-                  "failed": "rejected"}.get(state, "submitted" if rec.get("id") else state or "unknown")
-        return {"order_id": str(rec.get("id") or rec.get("order_id") or "") or None, "status": status,
-                "shares": qty, "avg_price": px, "dollars": dollars, "raw_state": state}
-
-    async def get_equity_order(self, order_id: str) -> dict[str, Any]:
-        role = self._roles.get("get_equity_orders")
-        if not role:
-            raise RuntimeError("Robinhood MCP did not expose get_equity_orders.")
-        acct = await self.ensure_account_number()
-        if not acct:
-            log.warning(
-                "Skipping get_equity_orders: account_number is required and unresolved."
-            )
-            raise RuntimeError(
-                "Robinhood account_number is required for get_equity_orders "
-                "and could not be resolved."
-            )
-        raw = await self._call_tool(role, {"account_number": acct, "order_id": order_id})
-        rec = self._match_order_record(raw, order_id) or self._first_record(raw)
-        return self._parse_equity_order(rec)
-
-    def __getattr__(self, name: str):
-        """Refuse a removed write name without opening a session.
-
-        The methods are not defined. Attribute access raises the same lock error
-        the guard raises, so a leftover caller cannot place an order.
-        """
-        refused = (
-            name.startswith("submit_")
-            or name.startswith("review_")
-            or name in {
-                "cancel_order",
-                "_place_and_confirm",
-                "_resolve_placed_order",
-                "_require_live",
-                "_build_open_order_args",
-                "_build_close_order_args",
-                "_build_equity_order_args",
-                "_ref_id",
-            }
-        )
-        if not refused:
-            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
-
-        async def _blocked(*_args, **_kwargs):
-            raise RobinhoodWriteBlocked(
-                f"ORDERS_HARD_DISABLED: refusing Robinhood MCP tool {name!r}"
-            )
-
-        return _blocked
 
     # ------------------------------------------------------------------ MCP plumbing
     @staticmethod
@@ -697,9 +511,22 @@ class RobinhoodMCPBroker(ExecutionBroker):
                         await session.initialize()
                         yield session
 
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """Call one MCP tool and return its parsed structured content (or text)."""
+    async def _read(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Read one allowlisted tool. Any other name raises before a session exists.
+
+        The lock runs first. The membership test has no flag: turning
+        ``ORDERS_HARD_DISABLED`` off would not let another name through.
+        """
         assert_mcp_tool_allowed(name)
+        if name not in READ_ONLY_MCP_TOOLS:
+            log.error(
+                "Refusing Robinhood MCP tool %r before any network call "
+                "(not on the read-only allowlist).",
+                name,
+            )
+            raise RobinhoodWriteBlocked(
+                f"ORDERS_HARD_DISABLED: refusing Robinhood MCP tool {name!r}"
+            )
         async with self._session() as session:
             result = await session.call_tool(name, arguments=arguments)
         if getattr(result, "isError", False):
@@ -711,20 +538,20 @@ class RobinhoodMCPBroker(ExecutionBroker):
         texts = [getattr(c, "text", "") for c in getattr(result, "content", [])]
         return "".join(texts)
 
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Same read as ``_read``.
+
+        ``build_market_data`` and the dashboard option-interest route still look
+        for this name. It is not a second call path.
+        """
+        return await self._read(name, arguments)
+
     @staticmethod
     def _resolve_roles(tools: list[str]) -> dict[str, str]:
-        lowered = {t.lower(): t for t in tools}
-        roles: dict[str, str] = {}
-        for role, hint_sets in _ROLE_HINTS.items():
-            for hints in hint_sets:
-                match = next(
-                    (orig for low, orig in lowered.items() if all(h in low for h in hints)),
-                    None,
-                )
-                if match:
-                    roles[role] = match
-                    break
-        return roles
+        present = set(tools)
+        return {
+            role: tool for role, tool in _EXACT_ROLES.items() if tool in present
+        }
 
     # ------------------------------------------------------------------ mapping seams
     # Shapes pinned against the live RH MCP schemas (2026-06-18); see module docstring.
@@ -793,14 +620,6 @@ class RobinhoodMCPBroker(ExecutionBroker):
         recs = cls._iter_records(raw)
         return recs[0] if recs else {}
 
-    @classmethod
-    def _match_order_record(cls, raw: Any, order_id: str) -> dict[str, Any]:
-        """The order record whose ``id`` equals ``order_id`` from a (list) tool result, else ``{}``."""
-        for rec in cls._iter_records(raw):
-            if str(rec.get("id")) == str(order_id):
-                return rec
-        return {}
-
     async def _fetch_instruments(self, option_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Map option_id -> instrument record (strike_price, type, chain_symbol, expiration).
 
@@ -809,7 +628,7 @@ class RobinhoodMCPBroker(ExecutionBroker):
         role = self._roles.get("option_instruments")
         if not role or not option_ids:
             return {}
-        raw = await self._call_tool(role, {"ids": ",".join(option_ids)})
+        raw = await self._read(role, {"ids": ",".join(option_ids)})
         out: dict[str, dict[str, Any]] = {}
         for rec in self._iter_records(raw):
             iid = rec.get("id")
@@ -956,54 +775,3 @@ class RobinhoodMCPBroker(ExecutionBroker):
             option_id=oid or None,
             status=PositionStatus.OPEN,
         ), None
-
-    @staticmethod
-    def _apply_order_status(order: Order, raw: Any) -> Order:
-        """Merge a broker order response into our Order.
-
-        Field names verified against live RH ``get_option_orders`` (2026-08-14): ``id``, ``state``
-        ("filled"/"unconfirmed"/"cancelled"/…), executed qty ``processed_quantity``, price ``price``.
-        The ``place_option_order`` response itself does NOT reliably carry the id, so submit paths
-        confirm via ``_place_and_confirm`` -> ``_resolve_placed_order`` (see those). Other field
-        aliases are kept for non-RH brokers.
-        """
-        from ..domain.enums import OrderStatus
-
-        rec = raw if isinstance(raw, dict) else {}
-        order.broker_order_id = str(
-            rec.get("id") or rec.get("order_id") or order.broker_order_id or ""
-        ) or None
-        broker_state = str(rec.get("state") or rec.get("status") or "").lower()
-        _STATE_MAP = {
-            "filled": OrderStatus.FILLED,
-            "partially_filled": OrderStatus.PARTIAL,
-            "partial": OrderStatus.PARTIAL,
-            "queued": OrderStatus.SUBMITTED,
-            "confirmed": OrderStatus.SUBMITTED,
-            "unconfirmed": OrderStatus.SUBMITTED,
-            "pending": OrderStatus.SUBMITTED,
-            "cancelled": OrderStatus.CANCELLED,
-            "canceled": OrderStatus.CANCELLED,
-            "rejected": OrderStatus.REJECTED,
-            "failed": OrderStatus.REJECTED,
-        }
-        if broker_state in _STATE_MAP:
-            order.status = _STATE_MAP[broker_state]
-        elif order.broker_order_id:
-            order.status = OrderStatus.SUBMITTED
-        # RH reports the executed quantity as ``processed_quantity`` (verified live 2026-08-14);
-        # keep filled_quantity/cumulative_quantity as fallbacks for other brokers/shapes.
-        filled = (rec.get("processed_quantity") or rec.get("filled_quantity")
-                  or rec.get("cumulative_quantity"))
-        if filled is not None:
-            try:
-                order.filled_qty = int(float(filled))
-            except (TypeError, ValueError):
-                pass
-        avg = rec.get("average_price") or rec.get("avg_fill_price") or rec.get("price")
-        if avg is not None:
-            try:
-                order.avg_fill_price = float(avg)
-            except (TypeError, ValueError):
-                pass
-        return order

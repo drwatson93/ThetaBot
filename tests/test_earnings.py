@@ -77,7 +77,7 @@ class _FakeBroker:
         self._raise = raise_exc
         self.calls: list[tuple[str, dict]] = []
 
-    async def _call_tool(self, name, arguments):
+    async def _read(self, name, arguments):
         self.calls.append((name, arguments))
         if self._raise is not None:
             raise self._raise

@@ -255,7 +255,7 @@ class _RhBook:
         self.fail_chains = False
         self.exp = (date.today() + timedelta(days=10)).isoformat()
 
-    async def _call_tool(self, name, args):
+    async def _read(self, name, args):
         self.calls.append(name)
         if name == "get_equity_quotes":
             return {"data": {"results": [{"quote": {"last_trade_price": "100"}}]}}
@@ -273,6 +273,8 @@ class _RhBook:
             }}]}}
         raise AssertionError(name)
 
+    # build_market_data still recognizes the session by this name.
+    _call_tool = _read
     _iter_records = staticmethod(RobinhoodMCPBroker._iter_records)
 
 

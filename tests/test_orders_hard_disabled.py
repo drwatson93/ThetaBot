@@ -17,7 +17,7 @@ from agentic.brokers.robinhood_mcp import (
 )
 from agentic.config import Settings
 from agentic.domain.enums import OrderStatus
-from agentic.domain.models import EntryDecision, Order
+from agentic.domain.models import EntryDecision
 from agentic.main import build_market_data
 from agentic.marketdata.quote import OptionContractQuote
 from tests.fakes import OrderExecutor
@@ -85,14 +85,6 @@ def _live_broker() -> RobinhoodMCPBroker:
     return b
 
 
-def _order() -> Order:
-    return Order(
-        decision_id="d", position_id="p", occ_symbol="AAA260724P00014000",
-        option_id="oid", quantity=1, limit_price=0.14, is_paper=False,
-        client_order_id="live-must-not-place", broker_order_id="oid-1",
-    )
-
-
 def test_constant_is_true_and_not_env_driven(monkeypatch):
     monkeypatch.setenv("ORDERS_HARD_DISABLED", "false")
     monkeypatch.setenv("i_understand_live_trading", "true")
@@ -138,22 +130,13 @@ async def test_live_armed_high_level_paths_blocked(monkeypatch):
 
     b = _live_broker()
     monkeypatch.setattr(b, "_session", forbidden_session)
-    order = _order()
 
-    with pytest.raises(RobinhoodWriteBlocked):
-        await b.submit_open_order(order)
-    with pytest.raises(RobinhoodWriteBlocked):
-        await b.submit_close_order(order)
-    with pytest.raises(RobinhoodWriteBlocked):
-        await b.review_open_order(order)
-    with pytest.raises(RobinhoodWriteBlocked):
-        await b.review_close_order(order)
-    with pytest.raises(RobinhoodWriteBlocked):
-        await b.cancel_order(order)
-    with pytest.raises(RobinhoodWriteBlocked):
-        await b.submit_equity_order(
-            symbol="XYZ", side="buy", quantity=1, price_hint=100.0,
-        )
+    for name in (
+        "submit_open_order", "submit_close_order", "review_open_order",
+        "review_close_order", "cancel_order", "submit_equity_order",
+    ):
+        with pytest.raises(AttributeError):
+            getattr(b, name)
     assert sessions["n"] == 0
 
 
@@ -270,6 +253,6 @@ async def test_paper_runtime_still_blocks_writes(monkeypatch):
     monkeypatch.setattr(broker, "_session", forbidden_session)
     with pytest.raises(RobinhoodWriteBlocked):
         assert_mcp_tool_allowed("place_option_order")
-    with pytest.raises(RobinhoodWriteBlocked):
-        await broker.submit_open_order(_order())
+    with pytest.raises(AttributeError):
+        broker.submit_open_order
     assert sessions["n"] == 0

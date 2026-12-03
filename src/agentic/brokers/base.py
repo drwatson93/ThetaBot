@@ -1,16 +1,15 @@
-"""The broker-agnostic execution interface.
+"""Read-only broker interface.
 
-Every venue (Robinhood MCP, robin_stocks, Alpaca, paper) implements ``ExecutionBroker``.
-The rest of the app depends only on this interface, so the "which broker / does RH
-support options yet" question is fully contained here. ``capabilities()`` reports
-whether the broker can place option orders — the factory probes this at startup.
+The Robinhood session implements ``ExecutionBroker``. The rest of the app depends
+on this interface. ``capabilities()`` still reports order flags so existing status
+routes can read them; this adapter sets both flags false.
 """
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from ..domain.models import EquityHolding, Order, Position
+from ..domain.models import EquityHolding, Position
 
 
 @dataclass
@@ -35,10 +34,6 @@ class ExecutionBroker(ABC):
     async def get_open_positions(self) -> list[Position]:
         """Return current open OPTION positions from the broker (source of truth)."""
 
-    @abstractmethod
-    async def get_order(self, order: Order) -> Order:
-        """Refresh and return the latest state of a previously submitted order."""
-
     # --- account reads; default empty so a quote-only session still type-checks ---
     async def get_buying_power(self) -> float:
         """Cash/buying power available for new cash-secured puts. Default: 0 (no entries)."""
@@ -51,10 +46,3 @@ class ExecutionBroker(ABC):
     async def get_equity_positions(self) -> list[EquityHolding]:
         """Long share positions (for covered calls + assignment detection). Default: none."""
         return []
-
-    async def resolve_option_id(self, occ_symbol: str) -> str | None:
-        """Resolve an OCC symbol to this broker's option-instrument id. Default: unknown."""
-        return None
-
-    async def get_equity_order(self, order_id: str) -> dict:
-        raise NotImplementedError("This broker does not read share orders.")

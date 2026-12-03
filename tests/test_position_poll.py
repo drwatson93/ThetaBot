@@ -11,7 +11,6 @@ import pytest
 from agentic.brokers.robinhood_mcp import RobinhoodMCPBroker
 from agentic.config import Settings
 from agentic.domain.enums import OptionType
-from agentic.domain.models import Order
 from agentic.services.killswitch import KillSwitch
 from agentic.services.scanner import OpportunityScanner
 from agentic.store.audit import AuditStore
@@ -74,7 +73,7 @@ def _install(monkeypatch, broker, payloads: dict):
         seen.append((name, dict(args)))
         return payloads[name](args) if callable(payloads[name]) else payloads[name]
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     return seen
 
 
@@ -225,77 +224,6 @@ async def test_scanner_does_not_call_portfolio_when_account_stays_blank(
     assert "000000111111" not in caplog.text
 
 
-def _order() -> Order:
-    return Order(
-        decision_id="d", position_id="p", occ_symbol="TSTA261120P00010000",
-        quantity=1, limit_price=0.20, is_paper=False, option_id="oid-good",
-        client_order_id="close-1", broker_order_id="ord-1",
-    )
-
-
-@pytest.mark.asyncio
-async def test_get_order_resolves_blank_account(monkeypatch):
-    broker = _broker(account_number="")
-    seen = _install(monkeypatch, broker, {
-        "get_accounts": {"data": {"accounts": [
-            {"account_number": ACCT, "agentic_allowed": True},
-        ]}},
-        "get_option_orders": {"data": {"results": []}},
-    })
-    await broker.get_order(_order())
-    orders = [args for name, args in seen if name == "get_option_orders"]
-    assert orders == [{"account_number": ACCT}]
-
-
-@pytest.mark.asyncio
-async def test_get_order_skips_call_when_account_unresolved(monkeypatch, caplog):
-    broker = _broker(account_number="")
-    seen = _install(monkeypatch, broker, {
-        "get_accounts": {"data": {"accounts": [
-            {"account_number": "000000111111", "agentic_allowed": False},
-            {"account_number": "000000222222", "agentic_allowed": False},
-        ]}},
-        "get_option_orders": {"data": {"results": []}},
-    })
-    with caplog.at_level(logging.WARNING, logger="agentic.brokers.rh_mcp"):
-        out = await broker.get_order(_order())
-    assert out.broker_order_id == "ord-1"
-    assert [name for name, _args in seen] == ["get_accounts"]
-    assert any("get_option_orders" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_get_equity_order_resolves_blank_account(monkeypatch):
-    broker = _broker(account_number="")
-    seen = _install(monkeypatch, broker, {
-        "get_accounts": {"data": {"accounts": [
-            {"account_number": ACCT, "agentic_allowed": True},
-        ]}},
-        "get_equity_orders": {"data": {"results": [
-            {"id": "eq-1", "state": "filled", "cumulative_quantity": "1", "average_price": "10"},
-        ]}},
-    })
-    out = await broker.get_equity_order("eq-1")
-    assert out["order_id"] == "eq-1"
-    assert [args for name, args in seen if name == "get_equity_orders"] == [
-        {"account_number": ACCT, "order_id": "eq-1"},
-    ]
-
-
-@pytest.mark.asyncio
-async def test_get_equity_order_raises_without_sending_when_unresolved(monkeypatch, caplog):
-    broker = _broker(account_number="")
-    seen = _install(monkeypatch, broker, {
-        "get_accounts": {"data": {"accounts": []}},
-        "get_equity_orders": {"data": {"results": []}},
-    })
-    with caplog.at_level(logging.WARNING, logger="agentic.brokers.rh_mcp"):
-        with pytest.raises(RuntimeError, match="could not be resolved"):
-            await broker.get_equity_order("eq-1")
-    assert [name for name, _args in seen] == ["get_accounts"]
-    assert any("get_equity_orders" in r.getMessage() for r in caplog.records)
-
-
 @pytest.mark.asyncio
 async def test_poll_log_has_counts_and_last4_only(monkeypatch, caplog):
     broker = _broker()
@@ -421,7 +349,7 @@ async def test_sole_bars_list_still_parses(monkeypatch):
         assert args["symbols"] == ["TSTA"]
         return payload
 
-    monkeypatch.setattr(broker, "_call_tool", fake)
+    monkeypatch.setattr(broker, "_read", fake)
     bars = await RobinhoodMarketData(broker).get_underlying_bars("TSTA", lookback_days=5)
     assert bars == [{"o": 9.0, "h": 11.0, "l": 8.0, "c": 10.0, "v": 100}]
 

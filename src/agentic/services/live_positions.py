@@ -281,7 +281,10 @@ async def _retry_pause(stop_event) -> None:
 
 
 async def _read_raw(broker, account_number: str | None):
-    ensure = getattr(broker, "ensure_account_number", None)
+    ensure = getattr(broker, "_ensure_account_number", None)
+    if not callable(ensure):
+        # Test books keep the older public name. The Robinhood adapter does not.
+        ensure = getattr(broker, "ensure_account_number", None)
     if ensure is None:
         if account_number:
             return await broker.get_open_positions(account_number)
