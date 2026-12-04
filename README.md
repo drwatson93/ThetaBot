@@ -176,6 +176,10 @@ On the VPS:
    # Never give this to a monitoring bot.
    CONTROL_TOKEN=another-long-random-string
 
+   # Optional. Bot config API. Comma-separated key-id:secret pairs.
+   # Authorization: Bearer <secret> on /api/bot. Leave blank to keep that API closed.
+   BOT_API_KEYS=
+
    # Optional. Pause-only token for a monitoring bot (cannot resume or change alerts).
    PAUSE_TOKEN=
 
@@ -401,6 +405,7 @@ If no fresh alert has arrived for a symbol, these gates simply **don't apply** (
 - **Assignment clock** (`cc_below_basis_after_days`, opt-in, per ticker): by default calls are never sold below cost basis, which on volatile names can park capital for months. With a clock set, shares still under water that many days after assignment may be written against below basis inside a 5-10% OTM band, so the capital turns over. The holdings table shows each name's days held and whether below-basis calls are allowed.
 - **Open interest:** `GET /api/option-oi?symbol=AAA` returns the full call+put chain with OI, volume, IV and greeks (Robinhood-sourced; Alpaca's snapshots carry no OI).
 - **Pause / resume:** pause mutes new alert webhooks. Resume needs the dashboard login or `CONTROL_TOKEN`. A monitoring bot can pause (only) with `POST /control/pause-only?token=$PAUSE_TOKEN&reason=...` — that token cannot resume.
+- **Bot config API** (`/api/bot`, optional): set `BOT_API_KEYS` to comma-separated `key-id:secret` pairs. Call with `Authorization: Bearer <secret>` (not `?token=`). A configured key can read and edit the watchlist, criteria, sizing, macro flags, and exit-rule numbers. The overlay file stays the source of truth. Audit rows store the key id, never the secret. An empty `BOT_API_KEYS` rejects every bot call. The key is not a dashboard login, and it cannot place, cancel, or read orders. Viewer Basic on the HTML pages is unchanged.
 - **Logs:** `docker compose logs -f` on the VPS.
 - **Updating:** `git pull && docker compose up -d --build`.
 - **Backups:** your whole state is `data/` (the SQLite DB + `rh_oauth.json`). Back that folder up.

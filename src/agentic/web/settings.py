@@ -174,9 +174,14 @@ def prepare_rules_update(
         if not isinstance(raw_params, dict):
             raise SettingsEditError(f"{cur.name}: params must be an object.")
         tunable = _TUNABLE_PARAMS[cur.rule_type]
+        # Profit-target trailing is not a number. trail_gap is optional: omitted keeps
+        # the stored value (the rule defaults to 0.20 when the key is absent).
+        profit_extras = (
+            frozenset({"trailing", "trail_gap"}) if cur.rule_type == "PROFIT_TARGET" else frozenset()
+        )
         current_params = dict(cur.params or {})
         for key, val in raw_params.items():
-            if key in tunable:
+            if key in tunable or key in profit_extras:
                 continue
             if key not in current_params:
                 raise SettingsEditError(f"Unknown parameter {key!r} on {cur.name!r}.")
@@ -190,6 +195,15 @@ def prepare_rules_update(
                 params[key] = _check_rule_number(cur.name, key, params[key], spec)
             elif not spec[3]:
                 raise SettingsEditError(f"{cur.name}: {key} is required.")
+        if cur.rule_type == "PROFIT_TARGET" and "trailing" in raw_params:
+            flag = raw_params["trailing"]
+            if not isinstance(flag, bool):
+                raise SettingsEditError(f"{cur.name}: trailing must be true or false.")
+            params["trailing"] = flag
+        if cur.rule_type == "PROFIT_TARGET" and "trail_gap" in raw_params:
+            params["trail_gap"] = _check_rule_number(
+                cur.name, "trail_gap", raw_params["trail_gap"], ("float", 0.05, 0.50, False),
+            )
         if cur.rule_type == "STOP_LOSS" and enabled:
             if params.get("loss_mult") is None and params.get("delta_stop") is None:
                 raise SettingsEditError(

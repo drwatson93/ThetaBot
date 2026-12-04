@@ -10,9 +10,10 @@ Two backends, preferred in order (see ``build_earnings_provider``):
   2. ``RHEarningsProvider`` — legacy standalone session on a static ``ROBINHOOD_MCP_TOKEN`` bearer,
      used only when that env var is set (e.g. token override / no OAuth broker).
 
-Fail-open everywhere: no source / no 'mcp' extra / any error → next_earnings returns None and
-nothing is gated. Alpaca has no earnings endpoint (corporate actions = dividends/splits only), so
-the RH MCP is the source.
+Fail-open when there is no source, the ``mcp`` extra is missing, or a read fails:
+``next_earnings`` returns None and nothing is gated. A write tool name re-raises
+``RobinhoodWriteBlocked``; it does not return None. Alpaca has no earnings endpoint
+(corporate actions = dividends/splits only), so the RH MCP is the source.
 """
 from __future__ import annotations
 
@@ -81,7 +82,9 @@ class BrokerEarningsProvider:
     session — the durable single-auth-path source. The broker's connect() probe already exposes
     the earnings tools, so this needs no second connection and no legacy ROBINHOOD_MCP_TOKEN. It
     delegates to the broker's ``_read`` (which serializes on the shared OAuth provider/lock,
-    so it never races the refresh-token rotation). Fail-open: missing tool / call error → None."""
+    so it never races the refresh-token rotation). A write tool name re-raises
+    ``RobinhoodWriteBlocked`` and does not return None. Any other missing tool or call
+    error returns None."""
 
     def __init__(self, broker: object, tool: str | None = None):
         self._broker = broker
@@ -96,6 +99,8 @@ class BrokerEarningsProvider:
         key = (symbol.upper(), today)
         if key in self._cache:
             return self._cache[key]
+        from ..brokers.robinhood_mcp import RobinhoodWriteBlocked
+
         val: date | None = None
         try:
             raw = await call(self._tool, {"symbol": symbol.upper()})
@@ -104,6 +109,8 @@ class BrokerEarningsProvider:
             data = raw.get("data", raw) if isinstance(raw, dict) else {}
             results = data.get("results", []) if isinstance(data, dict) else []
             val = parse_next_earnings(results, today)
+        except RobinhoodWriteBlocked:
+            raise
         except Exception as exc:  # noqa: BLE001 — earnings is advisory; never break the scan
             log.warning("Earnings lookup failed for %s: %s", symbol, exc)
             val = None
@@ -112,7 +119,12 @@ class BrokerEarningsProvider:
 
 
 class RHEarningsProvider:
-    """Reads next earnings per symbol via the RH MCP get_earnings_results tool (read-only)."""
+    """Reads next earnings per symbol via the RH MCP get_earnings_results tool (read-only).
+
+    A tool name that is not on the read-only allowlist re-raises ``RobinhoodWriteBlocked``
+    before a session is opened. That error does not return None. A missing earnings tool
+    or a later read error still fails open and returns None.
+    """
 
     def __init__(self, url: str = MCP_URL):
         self.url = url

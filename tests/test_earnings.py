@@ -115,6 +115,26 @@ async def test_broker_provider_failopen_on_error():
 
 
 @pytest.mark.asyncio
+async def test_broker_provider_reraises_write_block():
+    """A write tool name is not turned into None."""
+    broker = _FakeBroker(
+        ["get_earnings_results"], raise_exc=RobinhoodWriteBlocked("refused"),
+    )
+    with pytest.raises(RobinhoodWriteBlocked):
+        await BrokerEarningsProvider(broker).next_earnings("BULL")
+
+
+@pytest.mark.asyncio
+async def test_broker_provider_reraises_write_block():
+    """A write tool name is not turned into None."""
+    broker = _FakeBroker(
+        ["get_earnings_results"], raise_exc=RobinhoodWriteBlocked("refused"),
+    )
+    with pytest.raises(RobinhoodWriteBlocked):
+        await BrokerEarningsProvider(broker).next_earnings("BULL")
+
+
+@pytest.mark.asyncio
 async def test_broker_provider_no_earnings_tool():
     prov = BrokerEarningsProvider(_FakeBroker(["get_option_positions"]))
     assert prov._tool is None
