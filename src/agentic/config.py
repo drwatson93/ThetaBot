@@ -439,15 +439,20 @@ class Settings(BaseModel):
 def _deep_merge(base: dict, patch: dict, _prefix: str = "") -> dict:
     """Recursively merge ``patch`` into ``base`` (dicts merge; scalars/lists replace).
 
-    A null at ``entry.per_ticker.<SYMBOL>`` deletes that symbol. Scalar nulls still
-    replace, so a criteria gate set to null stays off. The bot writer uses the null
-    only so a symbol that also lives in the base file does not come back on reload.
+    A null whose parent path is ``entry.per_ticker`` is a symbol tombstone. The
+    symbol is matched case-insensitively and removed from the merged settings, so
+    a base-file override does not come back on reload. The null stays in the
+    overlay file. A null on a nested criteria field is kept (not popped), so a
+    gate set to null stays off. Re-adding the symbol clears the tombstone.
     """
     out = dict(base)
     for key, val in patch.items():
         path = f"{_prefix}.{key}" if _prefix else str(key)
-        if val is None and path.startswith("entry.per_ticker."):
-            out.pop(key, None)
+        if val is None and _prefix == "entry.per_ticker":
+            wanted = str(key).casefold()
+            for existing in list(out):
+                if str(existing).casefold() == wanted:
+                    out.pop(existing, None)
             continue
         if isinstance(val, dict) and isinstance(out.get(key), dict):
             out[key] = _deep_merge(out[key], val, path)
@@ -494,10 +499,20 @@ def strip_locked_overlay(overlay: dict | None) -> tuple[dict, list[str]]:
 
 
 def save_overlay(overlay: dict, path: str | Path | None = None) -> None:
-    """Persist the runtime settings overlay to the writable data volume."""
+    """Persist the runtime settings overlay to the writable data volume.
+
+    Writes a temp file in the same directory, fsyncs it, then ``os.replace``
+    so a crash mid-write cannot leave a half-written overlay.
+    """
     p = Path(path) if path is not None else OVERLAY_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(yaml.safe_dump(overlay, sort_keys=False), encoding="utf-8")
+    tmp = p.with_name(p.name + ".tmp")
+    data = yaml.safe_dump(overlay, sort_keys=False)
+    with tmp.open("w", encoding="utf-8") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, p)
 
 
 def resolve_config_path(explicit: str | Path | None = None) -> Path:

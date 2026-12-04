@@ -105,7 +105,8 @@ def _is_write_identifier(name: str) -> bool:
     stem = _stem(name.strip())
     if not stem or stem in _ALLOWED_NAMES:
         return False
-    return stem.startswith(_WRITE_PREFIXES)
+    # A bare prefix such as ``preview_`` is not a tool. The suffix must be non-empty.
+    return any(stem.startswith(prefix) and len(stem) > len(prefix) for prefix in _WRITE_PREFIXES)
 
 
 def _literal_text(value: object) -> str | None:
@@ -192,6 +193,11 @@ def _control_flow_body(stmt: ast.AST) -> list[ast.AST]:
         return nested
     if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
         return list(stmt.body) + list(stmt.orelse)
+    if isinstance(stmt, ast.Match):
+        nested: list[ast.AST] = []
+        for case in stmt.cases:
+            nested.extend(case.body)
+        return nested
     return []
 
 
@@ -204,6 +210,25 @@ def _hooks_in_body(body: list[ast.AST], rel: str, label: str) -> list[str]:
         if nested:
             found.extend(_hooks_in_body(nested, rel, label))
     return found
+
+
+def _format_piece(text: str, conversion: int, format_spec: ast.AST | None) -> str | None:
+    """Apply an f-string conversion and format spec when both are constant."""
+    if conversion == 114:  # !r
+        text = repr(text)
+    elif conversion == 97:  # !a
+        text = ascii(text)
+    elif conversion not in (-1, 115):  # none or !s
+        return None
+    if format_spec is not None:
+        spec = _constant_string(format_spec)
+        if spec is None:
+            return None
+        try:
+            text = format(text, spec)
+        except (TypeError, ValueError):
+            return None
+    return text
 
 
 def _constant_string(node: ast.AST | None) -> str | None:
@@ -247,9 +272,10 @@ def _constant_string(node: ast.AST | None) -> str | None:
                 parts.append(value.value)
                 continue
             if isinstance(value, ast.FormattedValue):
-                if value.conversion != -1 or value.format_spec is not None:
-                    return None
                 part = _constant_string(value.value)
+                if part is None:
+                    return None
+                part = _format_piece(part, value.conversion, value.format_spec)
                 if part is None:
                     return None
                 parts.append(part)
@@ -270,6 +296,25 @@ def _constant_string(node: ast.AST | None) -> str | None:
                 return None
             bits.append(bit)
         return sep.join(bits)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "format"
+        and not node.keywords
+    ):
+        fmt = _constant_string(node.func.value)
+        if fmt is None:
+            return None
+        args: list[str] = []
+        for arg in node.args:
+            part = _constant_string(arg)
+            if part is None:
+                return None
+            args.append(part)
+        try:
+            return fmt.format(*args)
+        except (IndexError, KeyError, TypeError, ValueError):
+            return None
     return None
 
 
@@ -281,16 +326,37 @@ def _expr_class_name(node: ast.AST) -> str | None:
     return None
 
 
+def _record_attr_hook(
+    target: ast.AST, lineno: int, rel: str, brokers_file: bool, found: list[str],
+) -> None:
+    if not isinstance(target, ast.Attribute) or target.attr not in _HOOKS:
+        return
+    name = _expr_class_name(target.value)
+    if name and _watch_class(name, brokers_file):
+        found.append(f"{rel}:{lineno} hook {name}.{target.attr}")
+
+
+def _bases_are_watched(bases: ast.AST | None, brokers_file: bool) -> bool:
+    nodes: list[ast.AST] = []
+    if isinstance(bases, (ast.Tuple, ast.List)):
+        nodes = list(bases.elts)
+    elif bases is not None:
+        nodes = [bases]
+    for elt in nodes:
+        name = _expr_class_name(elt)
+        if name and _watch_class(name, brokers_file):
+            return True
+    return False
+
+
 def _hook_attach_offenders(node: ast.AST, rel: str, brokers_file: bool) -> list[str]:
-    """``setattr(Cls, "__getattr__", fn)``, ``Cls.__getattr__ = fn``, and ``type(...)``."""
+    """Hooks attached after the class, including annotations, ``object.__setattr__``, and ``type``."""
     found: list[str] = []
     if isinstance(node, ast.Assign):
         for target in node.targets:
-            if not isinstance(target, ast.Attribute) or target.attr not in _HOOKS:
-                continue
-            name = _expr_class_name(target.value)
-            if name and _watch_class(name, brokers_file):
-                found.append(f"{rel}:{node.lineno} hook {name}.{target.attr}")
+            _record_attr_hook(target, node.lineno, rel, brokers_file, found)
+    if isinstance(node, ast.AnnAssign):
+        _record_attr_hook(node.target, node.lineno, rel, brokers_file, found)
     if not isinstance(node, ast.Call):
         return found
     func = node.func
@@ -299,10 +365,18 @@ def _hook_attach_offenders(node: ast.AST, rel: str, brokers_file: bool) -> list[
         hook = _constant_string(node.args[1])
         if name and hook in _HOOKS and _watch_class(name, brokers_file):
             found.append(f"{rel}:{node.lineno} hook {name}.{hook}")
+    if isinstance(func, ast.Attribute) and func.attr == "__setattr__" and len(node.args) >= 2:
+        name = _expr_class_name(node.args[0])
+        hook = _constant_string(node.args[1])
+        if name and hook in _HOOKS and _watch_class(name, brokers_file):
+            found.append(f"{rel}:{node.lineno} hook {name}.{hook}")
     if isinstance(func, ast.Name) and func.id == "type" and len(node.args) >= 3:
         class_name = _constant_string(node.args[0])
         namespace = node.args[2]
-        if class_name and _watch_class(class_name, brokers_file) and isinstance(namespace, ast.Dict):
+        watched = bool(class_name) and (
+            _watch_class(class_name, brokers_file) or _bases_are_watched(node.args[1], brokers_file)
+        )
+        if watched and class_name and isinstance(namespace, ast.Dict):
             for key in namespace.keys:
                 hook = _constant_string(key) if key is not None else None
                 if hook in _HOOKS:
@@ -312,9 +386,17 @@ def _hook_attach_offenders(node: ast.AST, rel: str, brokers_file: bool) -> list[
 
 def _mcp_tool_arg(node: ast.Call) -> ast.AST | None:
     func = node.func
-    if isinstance(func, ast.Attribute) and func.attr in _MCP_CALL_ATTRS and node.args:
-        return node.args[0]
-    if isinstance(func, ast.Name) and func.id in _MCP_CALL_NAMES and node.args:
+    is_mcp = (
+        isinstance(func, ast.Attribute) and func.attr in _MCP_CALL_ATTRS
+    ) or (
+        isinstance(func, ast.Name) and func.id in _MCP_CALL_NAMES
+    )
+    if not is_mcp:
+        return None
+    for keyword in node.keywords:
+        if keyword.arg == "name":
+            return keyword.value
+    if node.args:
         return node.args[0]
     return None
 
@@ -625,3 +707,58 @@ async def go(session, broker):
     offenders = _offenders_in_source(dirty, "src/agentic/services/added.py")
     for name in ("run_scan", "add_to_watchlist", "create_alert", "create_scan"):
         assert any(f"call {name!r}" in item for item in offenders), name
+
+
+def test_bare_write_prefix_is_not_a_tool():
+    """``preview_`` with nothing after the underscore is not an order tool."""
+    bare = 'label = "preview_"\nkeep = "place_"\nnote = "submit_"\n'
+    assert _offenders_in_source(bare, "src/agentic/services/added.py") == []
+    real = 'label = "preview_option"\n'
+    offenders = _offenders_in_source(real, "src/agentic/services/added.py")
+    assert any("preview_option" in item for item in offenders)
+
+
+def test_keyword_name_format_and_fstring_shapes_fail_the_guard():
+    source = '''
+async def go(session):
+    await session.call_tool(name="run_scan", arguments={})
+    require_read_only_tool(name="create_scan")
+
+built = "{}".format("place_option_order")
+converted = f"{'cancel_option_order'!s}"
+specified = f"{'review_option_order':s}"
+'''
+    offenders = _offenders_in_source(source, "src/agentic/services/added.py")
+    assert any("call 'run_scan'" in item for item in offenders)
+    assert any("call 'create_scan'" in item for item in offenders)
+    for name in ("place_option_order", "cancel_option_order", "review_option_order"):
+        assert any(name in item for item in offenders), name
+
+
+def test_annassign_setattr_match_and_broker_base_fail_the_guard():
+    source = '''
+def fn(self, name):
+    return None
+
+class RobinhoodMCPBroker:
+    pass
+
+RobinhoodMCPBroker.__getattr__: object = fn
+object.__setattr__(RobinhoodMCPBroker, "__getattribute__", fn)
+
+class QuoteAdapter:
+    match 1:
+        case 1:
+            def __getattr__(self, name):
+                return None
+
+Spawn = type("Spawn", (RobinhoodMCPBroker,), {"__getattr__": fn})
+Safe = type("Helper", (dict,), {"__getattr__": fn})
+'''
+    offenders = _offenders_in_source(source, "src/agentic/services/added.py")
+    assert any("hook RobinhoodMCPBroker.__getattr__" in item for item in offenders)
+    assert any("hook RobinhoodMCPBroker.__getattribute__" in item for item in offenders)
+    assert any("hook QuoteAdapter.__getattr__" in item for item in offenders)
+    assert any("hook Spawn.__getattr__" in item for item in offenders)
+    assert not any("hook Helper." in item for item in offenders)
+    assert not any("hook Safe." in item for item in offenders)

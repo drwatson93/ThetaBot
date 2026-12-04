@@ -172,3 +172,26 @@ class AlertStore:
             "SELECT * FROM scan_runs ORDER BY scanned_at DESC, rowid DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+    def hits(self, *, status: str | None, limit: int) -> list[dict[str, Any]]:
+        """Alert rows that have a scorecard row. ``status`` None returns every status."""
+        sql = (
+            "SELECT a.* FROM alerts a "
+            "INNER JOIN scorecard s ON s.alert_id = a.id"
+        )
+        params: list[Any] = []
+        if status is not None:
+            sql += " WHERE a.status = ?"
+            params.append(status)
+        sql += " ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?"
+        params.append(int(limit))
+        rows = self.db.conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def hit(self, alert_id: str) -> dict[str, Any] | None:
+        row = self.db.conn.execute(
+            "SELECT a.* FROM alerts a "
+            "INNER JOIN scorecard s ON s.alert_id = a.id WHERE a.id = ?",
+            (alert_id,),
+        ).fetchone()
+        return dict(row) if row else None

@@ -1499,7 +1499,7 @@ function collectRules(){
 }
 function rulesDiff(before, after){
   const lines = [];
-  const keys = ["profit_pct", "loss_mult", "delta_stop"];
+  const keys = ["profit_pct", "loss_mult", "delta_stop", "trailing", "trail_gap"];
   for(let i = 0; i < before.length; i++){
     const a = before[i], b = after[i];
     if(!!a.enabled !== !!b.enabled){
@@ -1510,8 +1510,16 @@ function rulesDiff(before, after){
       const bv = (b.params || {})[k];
       const aOff = av == null, bOff = bv == null;
       if(aOff && bOff) continue;
-      if(!aOff && !bOff && Number(av) === Number(bv)) continue;
-      const fmt = (v) => v == null ? "off" : String(v);
+      if(!aOff && !bOff){
+        if(k === "trailing"){
+          if(!!av === !!bv) continue;
+        } else if(Number(av) === Number(bv)) continue;
+      }
+      const fmt = (v) => {
+        if(v == null) return "off";
+        if(k === "trailing") return v ? "on" : "off";
+        return String(v);
+      };
       lines.push(a.name + " · " + k + ": " + fmt(av) + " → " + fmt(bv));
     }
   }

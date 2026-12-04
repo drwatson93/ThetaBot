@@ -362,10 +362,37 @@ def _load_overlay_dict() -> dict:
     return overlay if isinstance(overlay, dict) else {}
 
 
+def _clear_null_tombstone(mapping: dict, symbol: str) -> None:
+    """Drop a null per-ticker tombstone for ``symbol``, ignoring case."""
+    for key in list(mapping):
+        if str(key).upper() == symbol.upper() and mapping[key] is None:
+            mapping.pop(key, None)
+
+
+def _overlay_slot(mapping: dict, symbol: str) -> dict:
+    """The symbol's override dict. A null tombstone is removed, not merged."""
+    found = None
+    for key in list(mapping):
+        if str(key).upper() == symbol.upper():
+            found = key
+            break
+    slot = mapping.pop(found) if found is not None else None
+    if not isinstance(slot, dict):
+        slot = {}
+    return slot
+
+
 def _write_watchlist_overlay(
-    settings: Settings, *, overrides: dict[str, dict] | None = None, removed: set[str] | None = None
+    settings: Settings,
+    *,
+    overrides: dict[str, dict] | None = None,
+    removed: set[str] | None = None,
+    added: set[str] | None = None,
 ) -> None:
-    """Replace the watchlist list. Delete removed per-ticker keys; tombstone base-file keys."""
+    """Replace the watchlist list. Delete removed per-ticker keys; tombstone base-file keys.
+
+    Re-adding a symbol clears its null tombstone so the base-file overrides apply again.
+    """
     overlay = _load_overlay_dict()
     entry = overlay.get("entry")
     if not isinstance(entry, dict):
@@ -375,9 +402,10 @@ def _write_watchlist_overlay(
     per = entry.get("per_ticker")
     if not isinstance(per, dict):
         per = {}
+    for symbol in added or ():
+        _clear_null_tombstone(per, symbol)
     for symbol, fields in (overrides or {}).items():
-        slot = per.get(symbol)
-        slot = dict(slot) if isinstance(slot, dict) else {}
+        slot = _overlay_slot(per, symbol)
         slot.update(fields)
         per[symbol] = slot
     base_keys = _base_per_ticker_keys() if removed else set()
@@ -454,7 +482,7 @@ def add_tickers(settings: Settings, body: Any, actor: BotActor, audit: Any) -> d
 
     values = _mutate_and_diff(settings, apply)
     if values:
-        _write_watchlist_overlay(settings, overrides=overrides)
+        _write_watchlist_overlay(settings, overrides=overrides, added=set(tickers))
         _record(audit, actor, "add_tickers", values)
     return list_watchlist(settings)
 
