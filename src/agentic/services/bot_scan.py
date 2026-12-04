@@ -183,6 +183,11 @@ def _bot_source(actor: BotActor) -> str:
     return f"bot:{actor.key_id}"
 
 
+def _bot_audit(actor: BotActor) -> dict[str, str]:
+    """Source plus the key id and transport for a bot pause or resume row."""
+    return {"source": _bot_source(actor), "actor": actor.key_id, "transport": actor.transport}
+
+
 def _pause_source(killswitch: Any) -> str | None:
     """Who engaged the current pause. Unreadable rows are not bot-owned."""
     if not killswitch.is_paused():
@@ -246,6 +251,7 @@ def _audit_scan(deps: Any, actor: BotActor, force: bool, status: str) -> None:
         AuditEventType.SCAN_REQUEST,
         {
             "actor": actor.key_id,
+            "transport": actor.transport,
             "force": bool(force),
             "status": status,
             "request_id": actor.request_id,
@@ -283,9 +289,9 @@ def pause_scanner(deps: Any, body: Any, actor: BotActor) -> dict[str, Any]:
     killswitch = deps.killswitch
     if killswitch.is_paused():
         if _owned_by_bot(_pause_source(killswitch)) and killswitch.reason() != reason:
-            killswitch.pause(reason, source=_bot_source(actor))
+            killswitch.pause(reason, **_bot_audit(actor))
         return {"paused": True, "reason": killswitch.reason()}
-    killswitch.pause(reason, source=_bot_source(actor))
+    killswitch.pause(reason, **_bot_audit(actor))
     return {"paused": True, "reason": killswitch.reason()}
 
 
@@ -297,7 +303,7 @@ def resume_scanner(deps: Any, body: Any, actor: BotActor) -> dict[str, Any]:
         return {"paused": False, "reason": reason or killswitch.reason()}
     if not _owned_by_bot(_pause_source(killswitch)):
         raise BotConflict(_resume_refusal(killswitch.reason()))
-    killswitch.resume(reason or "bot", source=_bot_source(actor))
+    killswitch.resume(reason or "bot", **_bot_audit(actor))
     return {"paused": False, "reason": killswitch.reason()}
 
 

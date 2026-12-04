@@ -82,22 +82,45 @@ class KillSwitch:
         row = self.db.conn.execute("SELECT reason FROM control WHERE id = 1").fetchone()
         return row["reason"] if row else None
 
-    def pause(self, reason: str = "manual", *, source: str = "killswitch") -> None:
-        self._set(True, reason, source=source)
+    def pause(
+        self,
+        reason: str = "manual",
+        *,
+        source: str = "killswitch",
+        actor: str | None = None,
+        transport: str | None = None,
+    ) -> None:
+        self._set(True, reason, source=source, actor=actor, transport=transport)
         log.warning("KILL SWITCH ENGAGED: %s", reason)
 
-    def resume(self, reason: str = "manual", *, source: str = "killswitch") -> None:
-        self._set(False, reason, source=source)
+    def resume(
+        self,
+        reason: str = "manual",
+        *,
+        source: str = "killswitch",
+        actor: str | None = None,
+        transport: str | None = None,
+    ) -> None:
+        self._set(False, reason, source=source, actor=actor, transport=transport)
         log.info("Kill switch released: %s", reason)
 
-    def _set(self, paused: bool, reason: str, *, source: str = "killswitch") -> None:
+    def _set(
+        self,
+        paused: bool,
+        reason: str,
+        *,
+        source: str = "killswitch",
+        actor: str | None = None,
+        transport: str | None = None,
+    ) -> None:
         self.db.conn.execute(
             "UPDATE control SET paused = ?, reason = ?, updated_at = ? WHERE id = 1",
             (1 if paused else 0, reason, utcnow().isoformat()),
         )
         self.db.conn.commit()
-        self.audit.record(
-            AuditEventType.KILLSWITCH,
-            {"paused": paused, "reason": reason},
-            source=source,
-        )
+        payload: dict = {"paused": paused, "reason": reason}
+        if actor is not None:
+            payload["actor"] = actor
+        if transport is not None:
+            payload["transport"] = transport
+        self.audit.record(AuditEventType.KILLSWITCH, payload, source=source)
