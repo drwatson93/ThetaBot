@@ -97,6 +97,51 @@ def test_pause_token_header_and_idempotent_repause(ctx):
     assert len(rows) == 1
 
 
+def test_pause_only_replaces_a_bot_pause_and_leaves_other_rows(ctx):
+    client = ctx["client"]
+    killswitch = ctx["killswitch"]
+    audit = ctx["audit"]
+    killswitch.pause("bot hold", source="bot:grok-scanner")
+    taken = client.post(
+        "/control/pause-only",
+        params={"token": PAUSE, "reason": "monitor"},
+        auth=None,
+    )
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["already_paused"] is False
+    assert taken.json()["reason"] == "monitor"
+    assert killswitch.reason() == "monitor"
+    assert audit.latest(AuditEventType.KILLSWITCH)["source"] == "pause_token"
+    assert killswitch.pause_owned_by_bot() is False
+
+    killswitch.resume("clear")
+    killswitch.pause("auto-trip: 3 consecutive broker errors")
+    safety = client.post(
+        "/control/pause-only",
+        params={"token": PAUSE, "reason": "monitor again"},
+        auth=None,
+    )
+    assert safety.status_code == 200
+    assert safety.json()["already_paused"] is True
+    assert safety.json()["reason"].startswith("auto-trip")
+    assert audit.latest(AuditEventType.KILLSWITCH)["source"] == "killswitch"
+
+    killswitch.resume("clear")
+    killswitch.pause("manual")
+    owner = client.post(
+        "/control/pause-only",
+        params={"token": PAUSE, "reason": "monitor again"},
+        auth=None,
+    )
+    assert owner.status_code == 200
+    assert owner.json() == {
+        "status": "paused",
+        "reason": "manual",
+        "already_paused": True,
+    }
+    assert audit.latest(AuditEventType.KILLSWITCH)["source"] == "killswitch"
+
+
 def test_wrong_empty_and_control_token_rejected_on_pause_only(ctx):
     client = ctx["client"]
     assert client.post("/control/pause-only?token=wrong", auth=None).status_code == 401

@@ -8,7 +8,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from agentic.config import (
-    DEFAULT_EXAMPLE_PATH, REPO_ROOT, Settings, load_config, load_overlay,
+    DEFAULT_EXAMPLE_PATH, REPO_ROOT, Settings, load_config, load_overlay, save_overlay,
 )
 from agentic.domain.enums import AuditEventType
 from agentic.entry.risk import RiskSizer
@@ -397,3 +397,165 @@ def test_bot_error_message_has_no_account_number():
     with pytest.raises(BotError) as exc:
         validate_criteria_update(settings, {"criteria": {"delta_max": 0.9}})
     assert ACCOUNT not in str(exc.value)
+
+
+def test_comma_inside_bot_secret_rejects_every_key(tmp_path, monkeypatch, caplog):
+    """A comma is a pair separator. A broken segment must not mint a key or keep the others."""
+    import logging
+
+    from agentic.services.bot_auth import authenticate_bearer, configured_bot_keys
+
+    secret = "good-secret-value"
+    monkeypatch.setenv("BOT_API_KEYS", f"good:{secret},broken")
+    with caplog.at_level(logging.WARNING):
+        assert configured_bot_keys() == []
+    assert secret not in caplog.text
+    assert "broken" not in caplog.text
+    assert authenticate_bearer(secret) is None
+    client, _settings, _audit = _client(tmp_path, monkeypatch, keys=f"good:{secret},broken")
+    denied = client.get("/api/bot/watchlist", headers=_auth(secret), auth=None)
+    assert denied.status_code == 401
+    assert secret not in denied.text
+
+
+def test_two_bot_keys_and_a_trailing_comma_still_parse(monkeypatch):
+    from agentic.services.bot_auth import authenticate_bearer, configured_bot_keys
+
+    monkeypatch.setenv("BOT_API_KEYS", "alpha:alpha-secret-value,beta:beta-secret-value")
+    assert [key_id for key_id, _secret in configured_bot_keys()] == ["alpha", "beta"]
+    assert authenticate_bearer("beta-secret-value") == "beta"
+    monkeypatch.setenv("BOT_API_KEYS", "solo:solo-secret-value,")
+    assert authenticate_bearer("solo-secret-value") == "solo"
+
+
+def test_legacy_control_pair_rejects_the_list(monkeypatch):
+    from agentic.services.bot_auth import authenticate_bearer, configured_bot_keys
+
+    monkeypatch.setenv(
+        "BOT_API_KEYS", "legacy-control:alias-secret-value,good:good-secret-value",
+    )
+    assert configured_bot_keys() == []
+    assert authenticate_bearer("alias-secret-value") is None
+    assert authenticate_bearer("good-secret-value") is None
+
+
+def test_request_id_scrubs_webhook_url_and_header(monkeypatch):
+    from agentic.services.bot_auth import safe_request_id
+
+    url = "https://alerts.example.test/hook-do-not-echo"
+    header = "header-do-not-echo"
+    monkeypatch.setenv("TRADE_ALERT_URL", url)
+    monkeypatch.setenv("TRADE_ALERT_HEADER_VALUE", header)
+    monkeypatch.setenv("BOT_API_KEYS", "grok:SuperSecretValue")
+    scrubbed = safe_request_id(f"trace-{url}-{header}", "SuperSecretValue")
+    assert url.casefold() not in scrubbed.casefold()
+    assert header.casefold() not in scrubbed.casefold()
+
+
+def test_duplicate_bot_key_id_rejects_the_list(monkeypatch):
+    from agentic.services.bot_auth import configured_bot_keys
+
+    monkeypatch.setenv("BOT_API_KEYS", "good:one-secret-value,good:two-secret-value")
+    assert configured_bot_keys() == []
+
+
+def test_request_id_scrubs_secrets_ignoring_case(monkeypatch):
+    from agentic.services.bot_auth import safe_request_id
+
+    monkeypatch.setenv("BOT_API_KEYS", "grok:SuperSecretValue")
+    monkeypatch.setenv("CONTROL_TOKEN", "ControlTokenValue")
+    scrubbed = safe_request_id("trace-SUPERSECRETVALUE-1", "SuperSecretValue")
+    assert "supersecretvalue" not in scrubbed.casefold()
+    assert safe_request_id("trace-1", "SuperSecretValue") == "trace-1"
+    control = safe_request_id("xx-controltokenvalue-yy", "SuperSecretValue")
+    assert "controltokenvalue" not in control.casefold()
+
+
+def test_secret_compare_does_not_return_early_on_length():
+    import inspect
+
+    from agentic.services.bot_auth import _eq
+
+    assert _eq("same-secret", "same-secret") is True
+    assert _eq("short", "much-longer-secret") is False
+    assert _eq("abc", "abd") is False
+    source = inspect.getsource(_eq)
+    assert "encode()" in source
+    assert "len(got)" not in source
+
+
+def test_tombstone_is_case_insensitive_and_nested_nulls_reload(tmp_path, monkeypatch):
+    base = tmp_path / "base.yaml"
+    base.write_text(
+        "entry:\n"
+        "  watchlist: [KO, MSFT]\n"
+        "  per_ticker:\n"
+        "    KO:\n"
+        "      delta_max: 0.22\n"
+        "    MSFT:\n"
+        "      delta_max: 0.30\n"
+        "      min_iv_rank: 40\n",
+        encoding="utf-8",
+    )
+    overlay = tmp_path / "overlay.yaml"
+    monkeypatch.setenv("THETABOT_CONFIG", str(base))
+    monkeypatch.setattr("agentic.config.OVERLAY_PATH", overlay)
+    save_overlay({
+        "entry": {
+            "per_ticker": {
+                "ko": None,
+                "MSFT": {"min_iv_rank": None},
+            },
+        },
+    }, overlay)
+    loaded = load_config(base)
+    assert all(str(key).upper() != "KO" for key in loaded.entry.per_ticker)
+    assert loaded.entry.per_ticker["MSFT"]["delta_max"] == 0.30
+    assert loaded.entry.per_ticker["MSFT"]["min_iv_rank"] is None
+    again = load_overlay(overlay)
+    assert again["entry"]["per_ticker"]["ko"] is None
+    assert again["entry"]["per_ticker"]["MSFT"]["min_iv_rank"] is None
+    reloaded = load_config(base)
+    assert all(str(key).upper() != "KO" for key in reloaded.entry.per_ticker)
+    assert reloaded.entry.per_ticker["MSFT"]["min_iv_rank"] is None
+
+
+def test_readd_clears_per_ticker_tombstone(tmp_path, monkeypatch):
+    base = tmp_path / "base.yaml"
+    base.write_text(
+        "entry:\n  watchlist: [KO]\n  per_ticker:\n    KO:\n      delta_max: 0.22\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("THETABOT_CONFIG", str(base))
+    monkeypatch.setenv("BOT_API_KEYS", f"{KEY_ID}:{SECRET}")
+    monkeypatch.setattr("agentic.config.OVERLAY_PATH", tmp_path / "overlay.yaml")
+    settings = load_config(base)
+    db = Database(tmp_path / "bot.db")
+    audit = AuditStore(db)
+    deps = WebDeps(
+        settings=settings,
+        signals=SignalStore(db),
+        killswitch=KillSwitch(db, audit),
+        approval_gate=None,
+        audit=audit,
+        positions=PositionStore(db),
+        orders=OrderStore(db),
+        decisions=DecisionStore(db),
+    )
+    client = TestClient(create_app(deps))
+    removed = client.post(
+        "/api/bot/remove_tickers", json={"tickers": ["ko"]}, headers=_auth(), auth=None,
+    )
+    assert removed.status_code == 200, removed.text
+    assert all(str(key).upper() != "KO" for key in load_config(base).entry.per_ticker)
+    added = client.post(
+        "/api/bot/add_tickers", json={"tickers": ["KO"]}, headers=_auth(), auth=None,
+    )
+    assert added.status_code == 200, added.text
+    live = settings.entry.criteria_for("KO", settings.entry.criteria)
+    assert live.delta_max == 0.22
+    reloaded = load_config(base)
+    assert reloaded.entry.watchlist == ["KO"]
+    assert reloaded.entry.per_ticker["KO"]["delta_max"] == 0.22
+    per = (load_overlay().get("entry") or {}).get("per_ticker") or {}
+    assert not any(value is None and str(key).upper() == "KO" for key, value in per.items())

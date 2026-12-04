@@ -71,8 +71,12 @@ and have `data/rh_oauth.json`.
    `PAUSE_TOKEN` (a *different* long random string) lets a monitor pause via
    `POST /control/pause-only` without receiving `CONTROL_TOKEN`. Optional `BOT_API_KEYS`
    is a comma-separated list of `key-id:secret` pairs for `Authorization: Bearer` on
-   `/api/bot` (watchlist, criteria, rules). The audit row stores the key id, never the
-   secret. Leave it blank to keep `/api/bot` rejected. Do **not** print the resulting `.env`.
+   `/api/bot` (watchlist, criteria, rules, scan, hits, pause, webhook test, health).
+   A comma inside a secret makes the whole value malformed and every bot call is
+   rejected. The audit row stores the key id, never the secret. A bot key may pause
+   the scanner and may resume only a pause that a bot key made. An owner or safety
+   pause stays paused. Leave it blank to keep `/api/bot` rejected. Do **not** print
+   the resulting `.env`.
 
 2. **Robinhood token.** The user runs `python -m agentic.tools.rh_login` **on their desktop**,
    which writes `data/rh_oauth.json`. They copy that file to `./data/` on the server. Verify it
@@ -131,7 +135,8 @@ and have `data/rh_oauth.json`.
 | Recent logs | `docker compose logs --tail=100 -f` |
 | Restart after a config change | `docker compose up -d` |
 | Update to latest | `git pull && docker compose up -d --build` |
-| Mute new alert webhooks | pause from the dashboard, or `POST /control/pause-only` |
+| Mute new alert webhooks | pause from the dashboard, `POST /control/pause-only`, or `POST /api/bot/pause_scanner` |
+| Bot scan, hits, health | `curl -s -H "Authorization: Bearer $BOT_KEY" http://localhost:8000/api/bot/scan_status` |
 
 ## Common failure modes
 

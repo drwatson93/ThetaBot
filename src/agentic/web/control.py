@@ -85,6 +85,15 @@ def make_control_router(deps: "WebDeps") -> APIRouter:
             return JSONResponse({"status": "unauthorized"}, status_code=401)
         why = (reason or "pause_token").strip() or "pause_token"
         if deps.killswitch.is_paused():
+            # A bot pause must not stay resumable by the bot after a monitor pause.
+            # Owner and safety rows stay as they are.
+            if deps.killswitch.pause_owned_by_bot():
+                deps.killswitch.pause(why, source="pause_token")
+                return JSONResponse({
+                    "status": "paused",
+                    "reason": why,
+                    "already_paused": False,
+                })
             return JSONResponse({
                 "status": "paused",
                 "reason": deps.killswitch.reason(),

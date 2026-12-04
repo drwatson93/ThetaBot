@@ -377,3 +377,22 @@ def test_dashboard_settings_use_owner_login(client):
     assert "from_overlay" in html
     assert "view-only login" in html
     assert "postConfig({tax_reserve" not in html
+
+
+def test_save_overlay_replaces_atomically(tmp_path, monkeypatch):
+    path = tmp_path / "overlay.yaml"
+    path.write_text("entry:\n  watchlist: [AAA]\n", encoding="utf-8")
+    fsynced: list[int] = []
+    monkeypatch.setattr("agentic.config.os.fsync", lambda fd: fsynced.append(fd))
+    save_overlay({"entry": {"watchlist": ["BBB"]}}, path)
+    assert fsynced
+    assert load_overlay(path)["entry"]["watchlist"] == ["BBB"]
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    def explode(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("agentic.config.os.replace", explode)
+    with pytest.raises(OSError):
+        save_overlay({"entry": {"watchlist": ["CCC"]}}, path)
+    assert load_overlay(path)["entry"]["watchlist"] == ["BBB"]

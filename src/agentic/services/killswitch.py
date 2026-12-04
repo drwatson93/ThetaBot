@@ -25,15 +25,47 @@ class KillSwitch:
 
     def record_broker_error(self, where: str = "") -> None:
         """Count a broker/cycle failure; auto-engage the switch if the streak hits the
-        threshold. A later clean cycle resets the streak via ``record_success``."""
+        threshold. A later clean cycle resets the streak via ``record_success``.
+
+        A pause that is already on does not hide the trip. When the streak reaches
+        the threshold, a bot-owned pause is replaced by this auto-trip (default
+        non-bot source) so a bot key cannot resume it. An owner or safety pause
+        is left as it is.
+        """
         if self.auto_trip_threshold <= 0:
             return
         self._consecutive_errors += 1
-        if self._consecutive_errors >= self.auto_trip_threshold and not self.is_paused():
-            self.pause(
-                f"auto-trip: {self._consecutive_errors} consecutive broker errors"
-                + (f" ({where})" if where else "")
-            )
+        if self._consecutive_errors < self.auto_trip_threshold:
+            return
+        if self.is_paused() and not self.pause_owned_by_bot():
+            return
+        self.pause(
+            f"auto-trip: {self._consecutive_errors} consecutive broker errors"
+            + (f" ({where})" if where else "")
+        )
+
+    def pause_source(self) -> str | None:
+        """Source on the latest kill-switch row that says paused.
+
+        A missing row, a non-dict payload, or an unreadable audit value is None.
+        Callers treat None as not bot-owned.
+        """
+        try:
+            row = self.audit.latest(AuditEventType.KILLSWITCH)
+        except Exception as exc:  # noqa: BLE001 — unreadable audit is not a bot pause
+            log.warning("Kill-switch audit row could not be read (%s).", type(exc).__name__)
+            return None
+        if not isinstance(row, dict):
+            return None
+        payload = row.get("payload")
+        if not isinstance(payload, dict) or not payload.get("paused"):
+            return None
+        source = row.get("source")
+        return source if isinstance(source, str) else None
+
+    def pause_owned_by_bot(self) -> bool:
+        source = self.pause_source()
+        return isinstance(source, str) and source.startswith("bot:") and len(source) > len("bot:")
 
     def record_success(self) -> None:
         self._consecutive_errors = 0

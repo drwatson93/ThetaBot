@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 from datetime import date, datetime, timedelta
 
 from ..config import Settings
@@ -124,6 +125,10 @@ def _entry_match(alert: dict, positions):
     return None
 
 
+class ScanBusy(Exception):
+    """Another scan is already inside ``run_once``. Not a broker failure."""
+
+
 class OpportunityScanner:
     def __init__(
         self,
@@ -172,6 +177,9 @@ class OpportunityScanner:
         self.read_broker = read_broker
         self.sizer = RiskSizer(settings.entry.sizing)
         self._stop = asyncio.Event()
+        # One scan at a time. The bot API turns ScanBusy into HTTP 409.
+        self._scan_guard = threading.Lock()
+        self._scan_active = False
         # Latest scan snapshot for the dashboard.
         self.last_candidates: list[EntryCandidate] = []       # CSP candidates
         self.last_cc_candidates: list[EntryCandidate] = []    # covered-call candidates
@@ -256,8 +264,10 @@ class OpportunityScanner:
                 await self.run_once()
                 self.last_error = None
                 self.killswitch.record_success()
+            except ScanBusy:
+                log.info("Scanner cycle skipped: a scan is already running.")
             except Exception as exc:  # noqa: BLE001 — a bad scan must not kill the loop
-                self.last_error = str(exc)
+                self.last_error = type(exc).__name__
                 log.exception("Scanner cycle error: %s", exc)
                 self.audit.record(
                     AuditEventType.ERROR,
@@ -270,8 +280,25 @@ class OpportunityScanner:
             except asyncio.TimeoutError:
                 pass
 
-    async def run_once(self) -> int:
-        """One scan cycle: a CSP pass (watchlist) + a CC pass (shares held). Returns new alerts."""
+    async def run_once(self, force: bool = False) -> int:
+        """One scan cycle. Returns how many new alert rows were inserted.
+
+        ``force`` skips the market-hours and trading-start checks only. The
+        cycle still only reads. A pause still holds the webhook in ``_emit_play``.
+        A second caller while this is in progress raises ``ScanBusy``.
+        """
+        with self._scan_guard:
+            if self._scan_active:
+                raise ScanBusy()
+            self._scan_active = True
+        try:
+            return await self._scan_cycle(force)
+        finally:
+            with self._scan_guard:
+                self._scan_active = False
+
+    async def _scan_cycle(self, force: bool = False) -> int:
+        """CSP pass plus covered-call pass. ``run_once`` holds the one-scan flag."""
         cfg = self.settings.entry
         if not cfg.enabled:
             return 0
@@ -279,9 +306,9 @@ class OpportunityScanner:
         # Unsent CSP, CC, and exit rows stay pending or failed, and the next
         # unpaused scan posts each one once even if that scan does not approve it.
         # A closed session still records a skipped row so /health can see the loop.
-        if not is_market_hours():
+        if not force and not is_market_hours():
             return self._skip_scan("market_closed")
-        if not is_order_window(start=self.settings.trading_start):
+        if not force and not is_order_window(start=self.settings.trading_start):
             return self._skip_scan("outside_window")
         if self._broker_down():
             return self._skip_scan("broker degraded")

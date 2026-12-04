@@ -12,11 +12,14 @@ itself: with no bot keys configured, every bearer is rejected, including
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 import uuid
 from dataclasses import dataclass
 
 from ..config import get_secret, is_usable_secret
+
+log = logging.getLogger("agentic.bot_auth")
 
 LEGACY_ACTOR = "legacy-control"
 _KEY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -32,28 +35,56 @@ class BotActor:
 
 
 def configured_bot_keys() -> list[tuple[str, str]]:
-    """Parsed ``(key id, secret)`` pairs. Malformed entries are skipped."""
+    """Parsed ``(key id, secret)`` pairs.
+
+    A comma separates pairs. A secret must not contain a comma. Any malformed
+    segment rejects the whole value, so a broken secret cannot mint an extra
+    key or leave the other keys active. A pair whose id is ``legacy-control``
+    is malformed too: that id is only the ``CONTROL_TOKEN`` alias. The log line
+    is a count of entries and problems, never the values. An empty value is
+    "no keys", not a malformation.
+    """
     raw = get_secret("BOT_API_KEYS") or ""
+    if not raw.strip():
+        return []
     keys: list[tuple[str, str]] = []
+    problems = 0
+    entries = 0
+    seen: set[str] = set()
     for part in raw.split(","):
         part = part.strip()
+        if not part:
+            continue
+        entries += 1
         if ":" not in part:
+            problems += 1
             continue
         key_id, secret = part.split(":", 1)
         key_id = key_id.strip()
         secret = secret.strip()
-        if not key_id or not secret or not _KEY_ID.fullmatch(key_id):
-            continue
         if key_id == LEGACY_ACTOR:
+            # That id is only the CONTROL_TOKEN alias. A pair that claims it is malformed.
+            problems += 1
             continue
+        if (
+            not key_id
+            or not secret
+            or _KEY_ID.fullmatch(key_id) is None
+            or key_id in seen
+        ):
+            problems += 1
+            continue
+        seen.add(key_id)
         keys.append((key_id, secret))
+    if problems:
+        log.warning("BOT_API_KEYS rejected: %d entries, %d problems", entries, problems)
+        return []
     return keys
 
 
 def _eq(got: str, expected: str) -> bool:
-    if len(got) != len(expected):
-        return False
-    return hmac.compare_digest(got, expected)
+    """Constant-time compare. Encoding avoids an early return on length mismatch."""
+    return hmac.compare_digest(got.encode(), expected.encode())
 
 
 def authenticate_bearer(token: str | None) -> str | None:
@@ -88,19 +119,24 @@ def parse_bearer_header(authorization: str | None) -> str | None:
 
 
 def safe_request_id(header: str | None, token: str | None) -> str:
-    """A request id that cannot carry a configured secret or the presented bearer."""
+    """A request id that cannot carry a secret, the webhook URL, or the header value."""
     secrets = [secret for _key_id, secret in configured_bot_keys()]
     control = get_secret("CONTROL_TOKEN")
     if is_usable_secret(control) and control:
         secrets.append(control)
+    for name in ("TRADE_ALERT_URL", "TRADE_ALERT_HEADER_VALUE"):
+        raw = get_secret(name)
+        if raw and raw.strip():
+            secrets.append(raw.strip())
     if token:
         secrets.append(token)
     if header:
         cleaned = header.strip()
+        folded = cleaned.casefold()
         if (
             1 <= len(cleaned) <= 128
             and cleaned.isprintable()
-            and not any(secret and secret in cleaned for secret in secrets)
+            and not any(secret and secret.casefold() in folded for secret in secrets)
         ):
             return cleaned
     return uuid.uuid4().hex
