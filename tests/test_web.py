@@ -76,15 +76,6 @@ def test_brief_endpoint_renders_and_degrades(ctx):
     assert "Regime data unavailable" in j["body"]  # last_regime is None here
 
 
-def test_dashboard_page_js_escapes_survive(ctx):
-    # Guard: the brief panel + its mdLite renderer are in the one inline <script>. A raw newline in
-    # the non-raw _PAGE string (e.g. split("\n") unescaped) would break ALL dashboard JS. Assert the
-    # served page carries the ESCAPED forms verbatim.
-    html = ctx["client"].get("/").text
-    assert 'id="brief"' in html and "brief-run" in html
-    assert r'split("\n")' in html   # backslash-n survived (not collapsed to a real newline)
-
-
 def test_health(ctx):
     r = ctx["client"].get("/health")
     assert r.status_code == 200

@@ -217,7 +217,7 @@ def test_health_stays_200_when_feed_is_stale_or_no_scan_yet(tmp_path):
     assert body["status"] == "ok"
 
 
-def test_dashboard_renders_alert_chips_health_banner_and_drops_actions(tmp_path, monkeypatch):
+def test_alerts_json_pause_and_removed_action_routes(tmp_path, monkeypatch):
     monkeypatch.setenv("VIEWER_USER", VIEWER_USER)
     monkeypatch.setenv("VIEWER_PASSWORD", VIEWER_PASS)
     db = Database(tmp_path / "dash.db")
@@ -240,24 +240,8 @@ def test_dashboard_renders_alert_chips_health_banner_and_drops_actions(tmp_path,
         scanner=scanner,
     )
     client = TestClient(create_app(deps))
-    html = client.get("/dashboard", auth=OWNER).text
-    for status in ("new", "taken", "stale", "expired"):
-        assert f'data-status="{status}"' in html
-    assert 'data-flag="late"' in html
-    assert 'data-flag="partial"' in html
-    assert 'id="health-banner"' in html
-    assert 'id="scan-alerts"' in html
-    assert 'data-scanner="up"' in html
-    assert 'data-lock="on"' in html
-    assert "Orders locked" in html
-    assert 'id="pause-btn" data-paused="0">Pause</button>' in html
-    assert 'id="pause-ctl"' in html
-    assert "owner-only" in html
-    for gone in (
-        "/control/approve", "/control/reject", "/control/approve-entry",
-        "/control/reject-entry", "/control/roll",
-    ):
-        assert gone not in html
+    assert client.get("/", auth=OWNER).status_code == 404
+    assert client.get("/dashboard", auth=OWNER).status_code == 404
     alerts = client.get("/api/alerts", auth=OWNER).json()["alerts"]
     assert {row["status"] for row in alerts} == {"new", "taken", "stale", "expired"}
     assert any(row["late"] and row["partial"] for row in alerts)
@@ -270,12 +254,8 @@ def test_dashboard_renders_alert_chips_health_banner_and_drops_actions(tmp_path,
     assert client.post("/control/resume", auth=(VIEWER_USER, VIEWER_PASS)).status_code == 403
     paused = client.post("/control/pause", auth=OWNER)
     assert paused.status_code == 200 and paused.json()["status"] == "paused"
-    viewer_page = client.get("/", auth=(VIEWER_USER, VIEWER_PASS)).text
-    assert 'const ROLE = "viewer"' in viewer_page
-    assert 'id="pause-btn"' in viewer_page
-    owner_page = client.get("/", auth=OWNER).text
-    assert 'const ROLE = "owner"' in owner_page
-    assert 'id="pause-btn" data-paused="1">Resume</button>' in owner_page
+    assert client.get("/", auth=(VIEWER_USER, VIEWER_PASS)).status_code == 404
+    assert client.get("/", auth=OWNER).status_code == 404
 
     for path in (
         "/control/approve/x",

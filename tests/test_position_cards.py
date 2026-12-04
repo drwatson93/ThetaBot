@@ -5,10 +5,7 @@ Tickers in this file are synthetic (ZZZ, QQQX) only.
 from __future__ import annotations
 
 import copy
-import shutil
-import subprocess
 from datetime import date, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -376,52 +373,3 @@ def test_hot_rules_edit_changes_the_plan_without_restart(tmp_path, monkeypatch):
     assert by["ZZZ"]["pnl_pct"] == 69
     assert by["QQQX"]["pnl_pct"] == -69
 
-
-def test_dashboard_markup_has_fourth_square_and_drops_the_old_plan(tmp_path, monkeypatch):
-    client, _settings = _client(
-        tmp_path, monkeypatch, Settings(mode="paper", rules=_rules()), [],
-    )
-    html = client.get("/dashboard").text
-    assert "Percent P/L" in html
-    assert "p.pnl_pct" in html
-    assert "formatPnlPct" in html
-    assert "gaugeTargetLeft" in html
-    assert "data.profit_pct" in html
-    assert 'style="left:75%"' not in html
-    assert "data.plan" in html
-    assert "repeat(4,1fr)" in html
-    assert "rolls it for a credit" not in html
-    assert "auto-closes at +50% profit" not in html
-    assert "pings you at 2 days" not in html
-    assert "function planFor" not in html
-
-
-def test_format_pnl_pct_runs_in_javascript():
-    """Execute the dashboard's formatPnlPct and gaugeTargetLeft, not a copy."""
-    node = shutil.which("node") or shutil.which("nodejs")
-    if node is None and Path("/exec-daemon/node").exists():
-        node = "/exec-daemon/node"
-    if node is None:
-        pytest.skip("node is not installed")
-    src = Path("src/agentic/web/dashboard.html").read_text(encoding="utf-8")
-    start = src.index("function formatPnlPct")
-    end = src.index("async function loadHolds")
-    script = src[start:end] + """
-function check(cond, msg){ if(!cond){ console.error(msg); process.exit(1); } }
-const gain = formatPnlPct(69);
-check(gain.text === "+69%" && gain.cls === "pos-c", "gain");
-const loss = formatPnlPct(-69);
-check(loss.text === "-69%" && loss.cls === "neg", "loss");
-const zero = formatPnlPct(0);
-check(zero.text === "0%" && zero.cls === "", "zero");
-const missing = formatPnlPct(null);
-check(missing.text === "\\u2014" && missing.cls === "muted", "missing");
-const bad = formatPnlPct(NaN);
-check(bad.text === "\\u2014" && bad.cls === "muted", "nan");
-const inf = formatPnlPct(Infinity);
-check(inf.text === "\\u2014" && inf.cls === "muted", "inf");
-check(gaugeTargetLeft(0.5) === 75, "half");
-check(gaugeTargetLeft(0.8) === 90, "eighty");
-check(gaugeTargetLeft(null) === null, "off");
-"""
-    subprocess.run([node, "-e", script], check=True)

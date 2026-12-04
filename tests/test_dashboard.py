@@ -1,7 +1,5 @@
 """Dashboard: compute_stats P&L/win-rate logic + read-only API endpoints."""
 from datetime import date, datetime, timedelta, timezone
-from importlib.resources import files
-from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -104,9 +102,6 @@ def test_dashboard_endpoints(tmp_path):
     )
     client = TestClient(create_app(deps))
 
-    page = client.get("/dashboard")
-    assert page.status_code == 200 and "AgenticRobinhood" in page.text
-
     stats = client.get("/api/stats").json()
     assert stats["wins"] == 1 and stats["realized_pnl"] == 150.0
     # /api/stats now carries a windowed this-week block alongside the all-time headline numbers.
@@ -134,45 +129,6 @@ def _bare_app(tmp_path):
     return TestClient(create_app(deps))
 
 
-def test_dashboard_ships_control_ui(tmp_path):
-    """The redesigned page must include the connection hero + the editable controls."""
-    page = _bare_app(tmp_path).get("/dashboard").text
-    for marker in ('id="wl-in"', "What you&#39;re holding".replace("&#39;", "'"),
-                   "Connected to Robinhood", "TradingView levels",
-                   'id="tv-levels"', "powered by AgenticRobinhood",
-                   # Tuning panel: mobile config controls (multi-CSP, gates, per-ticker overrides)
-                   'data-tab="tuning"', 'id="tn-uc"', 'id="tn-em"', 'id="tn-vrp"',
-                   'id="tn-pt-sym"', 'id="tn-pt-save"'):
-        assert marker in page, f"missing dashboard marker: {marker!r}"
-
-
-def test_served_dashboard_matches_template_file(tmp_path):
-    """GET / and /dashboard serve dashboard.html with the five placeholders filled."""
-    from agentic.web.dashboard import _PAGE, _page_for
-
-    on_disk = Path("src/agentic/web/dashboard.html").read_bytes()
-    packaged = files("agentic.web").joinpath("dashboard.html").read_bytes()
-    assert _PAGE.encode("utf-8") == on_disk == packaged
-
-    db = Database(tmp_path / "page.db")
-    audit = AuditStore(db)
-    deps = WebDeps(
-        settings=Settings(mode="paper"), signals=SignalStore(db),
-        killswitch=KillSwitch(db, audit), approval_gate=None, audit=audit,
-        positions=PositionStore(db), orders=OrderStore(db), decisions=DecisionStore(db),
-    )
-    client = TestClient(create_app(deps))
-    expected = _page_for("owner", deps)
-    assert client.get("/dashboard").text == expected
-    assert client.get("/").text == expected
-    for token in (
-        "__TB_ROLE__", "__HEALTH_INNER__", "__ALERT_ROWS__",
-        "__PAUSE_BTN__", "__QUOTE_MAX_AGE__",
-    ):
-        assert token in _PAGE
-        assert token not in expected
-
-
 def test_option_oi_fail_open_without_rh_broker(tmp_path):
     """The OI endpoint degrades safely when Robinhood isn't the broker (e.g. paper): 200 +
     available=False, never a 500 and never touching a session."""
@@ -187,7 +143,7 @@ def test_auth_locked_when_no_password(tmp_path, monkeypatch):
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
     client = _bare_app(tmp_path)
     assert client.get("/api/stats", auth=None).status_code == 401
-    assert client.get("/dashboard", auth=None).status_code == 401
+    assert client.get("/", auth=None).status_code == 404
     assert client.get("/health", auth=None).status_code == 200  # health stays open
 
 
@@ -197,12 +153,12 @@ def test_auth_enforced_when_password_set(tmp_path, monkeypatch):
     client = _bare_app(tmp_path)
     # Protected endpoints reject anonymous / wrong creds...
     assert client.get("/api/stats", auth=None).status_code == 401
-    assert client.get("/dashboard", auth=None).status_code == 401
+    assert client.get("/", auth=None).status_code == 404
     assert client.get("/control/status", auth=None).status_code == 401
     assert client.get("/api/stats", auth=("me", "nope")).status_code == 401
-    # ...and accept correct creds.
+    # ...and accept correct creds. There is no HTML page.
     assert client.get("/api/stats", auth=("me", "s3cret")).status_code == 200
-    assert client.get("/dashboard", auth=("me", "s3cret")).status_code == 200
+    assert client.get("/", auth=("me", "s3cret")).status_code == 404
     # Open endpoints stay open: health (Coolify healthcheck) is never auth-gated.
     assert client.get("/health").status_code == 200
 

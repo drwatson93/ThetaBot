@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -427,7 +428,113 @@ def _current_actor(server: Server) -> BotActor | None:
     return actor if isinstance(actor, BotActor) else None
 
 
-async def _unauthorized(send: Send) -> None:
+# Defaults cover local dev, Starlette's testserver host, the in-process test client
+# (Host: test), and Render's public host. ``*.onrender.com`` is a suffix. mcp 1.28.1
+# itself only matches an exact host or a ``host:*`` port pattern, so a suffix hit is
+# added as that request's concrete header before the transport check.
+_DEFAULT_MCP_HOSTS = (
+    "localhost",
+    "localhost:*",
+    "127.0.0.1",
+    "127.0.0.1:*",
+    "[::1]",
+    "[::1]:*",
+    "test",
+    "testserver",
+    "*.onrender.com",
+)
+_DEFAULT_MCP_ORIGINS = (
+    "http://localhost",
+    "http://localhost:*",
+    "https://localhost",
+    "https://localhost:*",
+    "http://127.0.0.1",
+    "http://127.0.0.1:*",
+    "https://127.0.0.1",
+    "https://127.0.0.1:*",
+    "http://[::1]",
+    "http://[::1]:*",
+    "https://[::1]",
+    "https://[::1]:*",
+    "http://test",
+    "http://testserver",
+    "https://*.onrender.com",
+)
+
+
+def _csv_setting(name: str, default: tuple[str, ...]) -> list[str]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return list(default)
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _host_without_port(value: str) -> str:
+    text = value.strip()
+    if text.startswith("["):
+        end = text.find("]")
+        if end != -1:
+            return text[: end + 1]
+    if text.count(":") == 1:
+        return text.split(":", 1)[0]
+    return text
+
+
+def _suffix_match(value: str, pattern: str) -> bool:
+    """``*.example.com`` matches ``a.example.com``, not the apex or a lookalike."""
+    if not pattern.startswith("*."):
+        return False
+    suffix = pattern[1:]
+    host = _host_without_port(value).lower()
+    return len(host) > len(suffix) and host.endswith(suffix)
+
+
+def _pattern_match(value: str, pattern: str) -> bool:
+    got = value.strip().lower()
+    wanted = pattern.strip().lower()
+    if not got or not wanted:
+        return False
+    if "://" in wanted and "*." in wanted:
+        scheme, _, rest = wanted.partition("://")
+        if not got.startswith(scheme + "://"):
+            return False
+        return _suffix_match(got[len(scheme) + 3 :], rest)
+    if wanted.startswith("*."):
+        return _suffix_match(got, wanted)
+    if wanted.endswith(":*"):
+        return got.startswith(wanted[:-2] + ":")
+    return got == wanted
+
+
+def _admit_header(header: str | None, allowed: list[str]) -> None:
+    if not header or header in allowed:
+        return
+    if any(_pattern_match(header, pattern) for pattern in allowed):
+        allowed.append(header)
+
+
+def mcp_security_settings() -> TransportSecuritySettings:
+    """DNS-rebinding settings. Env replaces the defaults when the variable is set.
+
+    ``MCP_ALLOWED_HOSTS`` and ``MCP_ALLOWED_ORIGINS`` are comma-separated. An empty
+    or unset value keeps the defaults (localhost, testserver, ``*.onrender.com``).
+    """
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=_csv_setting("MCP_ALLOWED_HOSTS", _DEFAULT_MCP_HOSTS),
+        allowed_origins=_csv_setting("MCP_ALLOWED_ORIGINS", _DEFAULT_MCP_ORIGINS),
+    )
+
+
+def admit_transport_headers(scope: Scope, settings: TransportSecuritySettings) -> None:
+    """Let a suffix-pattern host or origin through the library's exact-match check."""
+    if not settings.enable_dns_rebinding_protection:
+        return
+    _admit_header(_header(scope, "host"), settings.allowed_hosts)
+    _admit_header(_header(scope, "origin"), settings.allowed_origins)
+
+
+async def bearer_unauthorized(send: Send) -> None:
     body = b'{"detail":"Unauthorized"}'
     await send({
         "type": "http.response.start",
@@ -444,8 +551,13 @@ async def _unauthorized(send: Send) -> None:
 class _McpEndpoint:
     """Bearer gate in front of the streamable HTTP session manager."""
 
-    def __init__(self, manager: StreamableHTTPSessionManager) -> None:
+    def __init__(
+        self,
+        manager: StreamableHTTPSessionManager,
+        security: TransportSecuritySettings,
+    ) -> None:
         self.manager = manager
+        self.security = security
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -453,8 +565,9 @@ class _McpEndpoint:
         # Query-string tokens are not read. CONTROL_TOKEN is not a bot key here.
         actor = mcp_actor(_header(scope, "authorization"), _header(scope, "x-request-id"))
         if actor is None:
-            await _unauthorized(send)
+            await bearer_unauthorized(send)
             return
+        admit_transport_headers(scope, self.security)
         state = scope.get("state")
         if state is None:
             state = {}
@@ -493,12 +606,11 @@ def build_mcp(deps: Any) -> tuple[_McpEndpoint, StreamableHTTPSessionManager]:
             return _safe_result(deps, body)
         return _safe_result(deps, data, error=False)
 
-    # Host allowlisting would reject the public Host behind the same proxy as the
-    # dashboard. The bearer check above is the gate.
+    security = mcp_security_settings()
     manager = StreamableHTTPSessionManager(
         app=server,
         json_response=True,
         stateless=True,
-        security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        security_settings=security,
     )
-    return _McpEndpoint(manager), manager
+    return _McpEndpoint(manager, security), manager

@@ -117,38 +117,6 @@ def _quote(*, bid: float, ask: float, delta: float) -> OptionQuote:
     )
 
 
-def test_rules_tab_reuses_owner_gate(client):
-    c, *_ = client
-    html = c.get("/").text
-    assert 'id="rules-save"' in html
-    assert "owner-only" in html and 'id="rules-save"' in html
-    assert 'id="rules-confirm"' in html
-    assert "Old → new" in html
-    assert "Null means that trigger is off" in html
-    assert "rules_base" in html
-    assert "display-only" in html
-    assert "lockRulesForm" in html
-    assert "e.status === 409" in html
-    assert "loadRulesEditor(true)" in html
-    assert "#pane-rules input, #pane-rules button" in html
-    assert "const ROLE = \"owner\";" in html
-    # Mode, live-arming, and broker are not fields on this editor.
-    assert 'id="rules-mode"' not in html
-    assert "mode: live" not in html
-
-
-def test_viewer_page_is_read_only_markup(client, monkeypatch):
-    monkeypatch.setenv("VIEWER_USER", VIEWER_USER)
-    monkeypatch.setenv("VIEWER_PASSWORD", VIEWER_PASS)
-    c, *_ = client
-    page = c.get("/", auth=(VIEWER_USER, VIEWER_PASS))
-    assert page.status_code == 200
-    assert 'const ROLE = "viewer";' in page.text
-    assert "view-only login" in page.text
-    assert 'id="rules-save"' in page.text
-    assert "body.role-viewer .owner-only{display:none" in page.text
-
-
 def test_owner_can_toggle_and_tune_rules(client):
     c, settings, audit, _scanner = client
     _seed(settings)

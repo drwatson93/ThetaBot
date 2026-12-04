@@ -181,7 +181,7 @@ def test_require_runtime_secrets_exits_when_viewer_user_matches_owner(monkeypatc
         require_runtime_secrets()
 
 
-def test_rules_page_and_api(tmp_path):
+def test_rules_api(tmp_path):
     db = Database(tmp_path / "r.db")
     audit = AuditStore(db)
     settings = Settings(mode="paper")
@@ -189,8 +189,7 @@ def test_rules_page_and_api(tmp_path):
                    killswitch=KillSwitch(db, audit), approval_gate=None, audit=audit,
                    positions=PositionStore(db), orders=OrderStore(db), decisions=DecisionStore(db))
     client = TestClient(create_app(deps))
-    page = client.get("/rules")
-    assert page.status_code == 200 and "Active trading rules" in page.text
+    assert client.get("/rules").status_code == 404
     body = client.get("/api/rules").json()
     names = {r["name"] for r in body["rules"]}
     assert "Real orders" in names
@@ -203,9 +202,6 @@ def test_rules_page_and_api(tmp_path):
     assert "Pause-only token" in names
     assert "Trade alerts" in names
     assert any("NYSE" in r["value"] or "NYSE" in r["detail"] for r in body["rules"])
-    dash = client.get("/dashboard").text
-    assert 'data-tab="rules"' in dash
-    assert "/control/approve" not in dash
 
 
 def test_describe_rules_reads_same_settings():

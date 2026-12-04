@@ -335,18 +335,6 @@ def test_test_alert_reports_unconfigured(tmp_path, monkeypatch):
     assert r.json()["error"] == "webhook not configured"
 
 
-def test_dashboard_has_alerts_control(tmp_path, monkeypatch):
-    client, _, _ = _client(tmp_path, monkeypatch)
-    html = client.get("/").text
-    assert 'id="alerts-card"' in html
-    assert "Trade alerts" in html
-    assert 'data-mode="instant"' in html
-    assert "/control/alerts-mode" in html
-    assert HOOK not in html
-
-
-
-
 async def test_ops_last_error_untouched_by_alert_failure(tmp_path, monkeypatch):
     """Watcher bots alarm on engine last_error; alert delivery must use alerts.last_error."""
     monkeypatch.setenv("TRADE_ALERT_URL", HOOK)
