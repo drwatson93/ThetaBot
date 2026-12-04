@@ -489,6 +489,138 @@ def test_webhook_test_never_returns_url_or_header(tmp_path, monkeypatch):
     _assert_no_account(response)
 
 
+def test_auto_trip_under_bot_pause_blocks_resume(tmp_path, monkeypatch):
+    client, deps, audit, _scanner = _wire(tmp_path, monkeypatch)
+    deps.killswitch.auto_trip_threshold = 3
+    paused = client.post(
+        "/api/bot/pause_scanner",
+        json={"reason": "bot pause"},
+        headers=_auth(),
+        auth=None,
+    )
+    assert paused.status_code == 200, paused.text
+    for _ in range(3):
+        deps.killswitch.record_broker_error("scanner")
+    row = audit.latest(AuditEventType.KILLSWITCH)
+    assert row["source"] == "killswitch"
+    assert str(row["payload"]["reason"]).startswith("auto-trip:")
+    resumed = client.post("/api/bot/resume_scanner", json={}, headers=_auth(), auth=None)
+    assert resumed.status_code == 409, resumed.text
+    assert resumed.json()["error"] == "pause owned by safety; needs Mario"
+    assert deps.killswitch.is_paused() is True
+
+
+def test_scan_status_hides_broker_text_in_last_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADE_ALERT_URL", WEBHOOK_URL)
+    monkeypatch.setenv("TRADE_ALERT_HEADER_VALUE", HEADER_VALUE)
+    client, deps, _audit, scanner = _wire(tmp_path, monkeypatch, book=_Book())
+    scanner.last_error = "TimeoutError"
+    clean = client.get("/api/bot/scan_status", headers=_auth(), auth=None)
+    assert clean.status_code == 200, clean.text
+    assert clean.json()["last_error"] == "TimeoutError"
+    balance = "88421.55"
+    scanner.last_error = (
+        f"TimeoutError account {ACCOUNT} balance {balance} {WEBHOOK_URL} {HEADER_VALUE}"
+    )
+    dirty = client.get("/api/bot/scan_status", headers=_auth(), auth=None)
+    assert dirty.status_code == 200, dirty.text
+    assert dirty.json()["last_error"] is None
+    assert ACCOUNT not in dirty.text
+    assert balance not in dirty.text
+    assert WEBHOOK_URL not in dirty.text
+    assert HEADER_VALUE not in dirty.text
+    _assert_no_account(dirty)
+
+
+def test_scan_gap_holds_when_the_audit_write_fails(tmp_path, monkeypatch):
+    _close_window(monkeypatch)
+    client, _deps, audit, _scanner = _wire(tmp_path, monkeypatch, book=_Book())
+    client = TestClient(client.app, raise_server_exceptions=False)
+    real = audit.record
+
+    def record(event_type, payload=None, **kwargs):
+        if event_type == AuditEventType.SCAN_REQUEST:
+            raise RuntimeError("audit down")
+        return real(event_type, payload, **kwargs)
+
+    monkeypatch.setattr(audit, "record", record)
+    first = client.post("/api/bot/run_scan", json={}, headers=_auth(), auth=None)
+    assert first.status_code == 500, first.text
+    assert SECRET not in first.text
+    second = client.post("/api/bot/run_scan", json={}, headers=_auth(), auth=None)
+    assert second.status_code == 429, second.text
+    assert "too soon" in second.json()["error"]
+
+
+def test_unreadable_pause_row_refuses_bot_resume(tmp_path, monkeypatch):
+    client, deps, audit, _scanner = _wire(tmp_path, monkeypatch)
+    deps.killswitch.pause("bot pause", source=f"bot:{KEY_ID}")
+
+    def bad_row(*_args, **_kwargs):
+        return {"payload": "not-a-dict", "source": f"bot:{KEY_ID}"}
+
+    monkeypatch.setattr(audit, "latest", bad_row)
+    refused = client.post("/api/bot/resume_scanner", json={}, headers=_auth(), auth=None)
+    assert refused.status_code == 409, refused.text
+    assert deps.killswitch.is_paused() is True
+
+    def explode(*_args, **_kwargs):
+        raise json.JSONDecodeError("bad", "x", 0)
+
+    monkeypatch.setattr(audit, "latest", explode)
+    again = client.post("/api/bot/resume_scanner", json={}, headers=_auth(), auth=None)
+    assert again.status_code == 409, again.text
+    assert deps.killswitch.is_paused() is True
+    assert SECRET not in again.text
+
+
+def test_bot_pause_rejects_a_safety_reason(tmp_path, monkeypatch):
+    client, deps, _audit, _scanner = _wire(tmp_path, monkeypatch)
+    for reason in ("auto-trip: 1 consecutive broker errors", "broker degraded", "safety stop"):
+        denied = client.post(
+            "/api/bot/pause_scanner",
+            json={"reason": reason},
+            headers=_auth(),
+            auth=None,
+        )
+        assert denied.status_code == 400, denied.text
+        assert deps.killswitch.is_paused() is False
+    allowed = client.post(
+        "/api/bot/pause_scanner",
+        json={"reason": "bot pause"},
+        headers=_auth(),
+        auth=None,
+    )
+    assert allowed.status_code == 200, allowed.text
+
+
+def test_pause_token_takes_a_bot_pause(tmp_path, monkeypatch):
+    from agentic.web import control as control_mod
+
+    control_mod._pause_fail_times.clear()
+    monkeypatch.setenv("PAUSE_TOKEN", "test-pause-token-ok-long")
+    client, deps, audit, _scanner = _wire(tmp_path, monkeypatch)
+    paused = client.post(
+        "/api/bot/pause_scanner",
+        json={"reason": "bot pause"},
+        headers=_auth(),
+        auth=None,
+    )
+    assert paused.status_code == 200, paused.text
+    taken = client.post(
+        "/control/pause-only",
+        params={"token": "test-pause-token-ok-long", "reason": "monitor"},
+        auth=None,
+    )
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["reason"] == "monitor"
+    assert audit.latest(AuditEventType.KILLSWITCH)["source"] == "pause_token"
+    resumed = client.post("/api/bot/resume_scanner", json={}, headers=_auth(), auth=None)
+    assert resumed.status_code == 409, resumed.text
+    assert resumed.json()["error"] == "pause owned by owner; needs Mario"
+    assert deps.killswitch.is_paused() is True
+
+
 def test_viewer_cannot_pause_with_basic(tmp_path, monkeypatch):
     monkeypatch.setenv("VIEWER_USER", VIEWER_USER)
     monkeypatch.setenv("VIEWER_PASSWORD", VIEWER_PASS)

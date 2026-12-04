@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 import time
 from typing import Any
@@ -34,6 +35,7 @@ _EARLY_SKIP_REASONS = frozenset({
     "broker position read failed",
 })
 _BANNED_KEYS = frozenset({"account_number", "account"})
+_ERROR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _HIT_FIELDS = (
     "id", "kind", "underlying", "occ_symbol", "strike", "expiration",
     "contracts", "premium", "bid", "ask", "status", "delivery_status",
@@ -182,16 +184,14 @@ def _bot_source(actor: BotActor) -> str:
 
 
 def _pause_source(killswitch: Any) -> str | None:
-    """Who engaged the current pause, from the latest kill-switch audit row."""
+    """Who engaged the current pause. Unreadable rows are not bot-owned."""
     if not killswitch.is_paused():
         return None
-    row = killswitch.audit.latest(AuditEventType.KILLSWITCH)
-    if not row:
+    try:
+        source = killswitch.pause_source()
+    except Exception as exc:  # noqa: BLE001 — a bad audit row must not become a 500
+        log.warning("Pause source could not be read (%s).", type(exc).__name__)
         return None
-    payload = row.get("payload") or {}
-    if not payload.get("paused"):
-        return None
-    source = row.get("source")
     return source if isinstance(source, str) else None
 
 
@@ -199,9 +199,13 @@ def _owned_by_bot(source: str | None) -> bool:
     return isinstance(source, str) and source.startswith("bot:") and len(source) > len("bot:")
 
 
-def _resume_refusal(reason: str | None) -> str:
+def _is_safety_reason(reason: str | None) -> bool:
     text = (reason or "").casefold()
-    if text.startswith("auto-trip") or "degraded" in text or "safety" in text:
+    return text.startswith("auto-trip") or "degraded" in text or "safety" in text
+
+
+def _resume_refusal(reason: str | None) -> str:
+    if _is_safety_reason(reason):
         return "pause owned by safety; needs Mario"
     return "pause owned by owner; needs Mario"
 
@@ -251,6 +255,14 @@ def _audit_scan(deps: Any, actor: BotActor, force: bool, status: str) -> None:
     log.info("bot scan actor=%s force=%s status=%s", actor.key_id, bool(force), status)
 
 
+def _audit_scan_best_effort(deps: Any, actor: BotActor, force: bool, status: str) -> None:
+    """Write the audit row, then let the caller return 409 or 429 anyway."""
+    try:
+        _audit_scan(deps, actor, force, status)
+    except Exception as exc:  # noqa: BLE001 — the HTTP status is the caller's
+        log.warning("bot scan audit failed (%s)", type(exc).__name__)
+
+
 def _retry_after(gate: _BotScanGate) -> int | None:
     if gate.last_started is None:
         return None
@@ -266,6 +278,8 @@ def pause_scanner(deps: Any, body: Any, actor: BotActor) -> dict[str, Any]:
     Inserts stay pending: the scanner still runs, and ``_emit_play`` does not post.
     """
     reason = _optional_reason(body, default="bot") or "bot"
+    if _is_safety_reason(reason):
+        raise BotError("pause reason is reserved for safety")
     killswitch = deps.killswitch
     if killswitch.is_paused():
         if _owned_by_bot(_pause_source(killswitch)) and killswitch.reason() != reason:
@@ -326,11 +340,11 @@ async def run_scan(deps: Any, body: Any, actor: BotActor) -> dict[str, Any]:
     gate = _gate(deps)
     with gate.lock:
         if gate.running or bool(getattr(scanner, "_scan_active", False)):
-            _audit_scan(deps, actor, force, "conflict")
+            _audit_scan_best_effort(deps, actor, force, "conflict")
             raise BotConflict("scan already running")
         retry = _retry_after(gate)
         if retry is not None:
-            _audit_scan(deps, actor, force, "rate_limited")
+            _audit_scan_best_effort(deps, actor, force, "rate_limited")
             raise BotRateLimited(retry)
         gate.running = True
     try:
@@ -339,26 +353,37 @@ async def run_scan(deps: Any, body: Any, actor: BotActor) -> dict[str, Any]:
         try:
             inserted = await scanner.run_once(force=force)
         except ScanBusy:
-            _audit_scan(deps, actor, force, "conflict")
+            _audit_scan_best_effort(deps, actor, force, "conflict")
             raise BotConflict("scan already running") from None
         except (BotError, BotConflict, BotFailure):
             raise
         except Exception as exc:
             log.warning("bot scan failed (%s)", type(exc).__name__)
-            _audit_scan(deps, actor, force, "error")
             gate.last_started = time.monotonic()
+            _audit_scan_best_effort(deps, actor, force, "error")
             raise BotFailure("scan failed") from None
         after = store.runs() if store is not None else []
         row = after[-1] if len(after) > before else None
         body_out = _result_from_run(
             scanner, inserted, row, enabled=bool(deps.settings.entry.enabled),
         )
-        _audit_scan(deps, actor, force, str(body_out["status"]))
+        # The gap starts when the scan returns, even if the audit write fails.
         gate.last_started = time.monotonic()
+        _audit_scan(deps, actor, force, str(body_out["status"]))
         return _public(body_out)
     finally:
         with gate.lock:
             gate.running = False
+
+
+def _public_last_error(value: Any) -> str | None:
+    """Exception class name only. A message can carry account or webhook text."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if _ERROR_NAME.fullmatch(name):
+        return name
+    return None
 
 
 def get_scan_status(deps: Any) -> dict[str, Any]:
@@ -376,7 +401,9 @@ def get_scan_status(deps: Any) -> dict[str, Any]:
         "age_seconds": snap.get("age_seconds"),
         "window_seconds": snap.get("window_seconds"),
         "watchlist_count": len(deps.settings.entry.watchlist or []),
-        "last_error": getattr(scanner, "last_error", None) if scanner is not None else None,
+        "last_error": _public_last_error(
+            getattr(scanner, "last_error", None) if scanner is not None else None
+        ),
         "last_skips": list(getattr(scanner, "last_skips", []) or []) if scanner is not None else [],
         "feed_age_seconds": feed_age_seconds(scanner) if scanner is not None else None,
         "orders_hard_disabled": ORDERS_HARD_DISABLED,

@@ -300,7 +300,6 @@ def _constant_string(node: ast.AST | None) -> str | None:
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "format"
-        and not node.keywords
     ):
         fmt = _constant_string(node.func.value)
         if fmt is None:
@@ -311,8 +310,16 @@ def _constant_string(node: ast.AST | None) -> str | None:
             if part is None:
                 return None
             args.append(part)
+        kwargs: dict[str, str] = {}
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                return None
+            part = _constant_string(keyword.value)
+            if part is None:
+                return None
+            kwargs[keyword.arg] = part
         try:
-            return fmt.format(*args)
+            return fmt.format(*args, **kwargs)
         except (IndexError, KeyError, TypeError, ValueError):
             return None
     return None
@@ -349,6 +356,26 @@ def _bases_are_watched(bases: ast.AST | None, brokers_file: bool) -> bool:
     return False
 
 
+def _namespace_hooks(namespace: ast.AST) -> list[str]:
+    """Hook names in a ``{...}`` display or a ``dict(...)`` call."""
+    hooks: list[str] = []
+    if isinstance(namespace, ast.Dict):
+        for key in namespace.keys:
+            hook = _constant_string(key) if key is not None else None
+            if hook in _HOOKS:
+                hooks.append(hook)
+        return hooks
+    if (
+        isinstance(namespace, ast.Call)
+        and isinstance(namespace.func, ast.Name)
+        and namespace.func.id == "dict"
+    ):
+        for keyword in namespace.keywords:
+            if keyword.arg in _HOOKS:
+                hooks.append(keyword.arg)
+    return hooks
+
+
 def _hook_attach_offenders(node: ast.AST, rel: str, brokers_file: bool) -> list[str]:
     """Hooks attached after the class, including annotations, ``object.__setattr__``, and ``type``."""
     found: list[str] = []
@@ -372,26 +399,34 @@ def _hook_attach_offenders(node: ast.AST, rel: str, brokers_file: bool) -> list[
             found.append(f"{rel}:{node.lineno} hook {name}.{hook}")
     if isinstance(func, ast.Name) and func.id == "type" and len(node.args) >= 3:
         class_name = _constant_string(node.args[0])
-        namespace = node.args[2]
-        watched = bool(class_name) and (
-            _watch_class(class_name, brokers_file) or _bases_are_watched(node.args[1], brokers_file)
+        watched = _bases_are_watched(node.args[1], brokers_file) or (
+            bool(class_name) and _watch_class(class_name, brokers_file)
         )
-        if watched and class_name and isinstance(namespace, ast.Dict):
-            for key in namespace.keys:
-                hook = _constant_string(key) if key is not None else None
-                if hook in _HOOKS:
-                    found.append(f"{rel}:{node.lineno} hook {class_name}.{hook}")
+        if watched:
+            label = class_name or "type"
+            for hook in _namespace_hooks(node.args[2]):
+                found.append(f"{rel}:{node.lineno} hook {label}.{hook}")
     return found
 
 
+def _is_mcp_callee(func: ast.AST) -> bool:
+    if isinstance(func, ast.Attribute) and func.attr in _MCP_CALL_ATTRS:
+        return True
+    if isinstance(func, ast.Name) and func.id in _MCP_CALL_NAMES:
+        return True
+    if (
+        isinstance(func, ast.Call)
+        and isinstance(func.func, ast.Name)
+        and func.func.id == "getattr"
+        and len(func.args) >= 2
+    ):
+        attr = _constant_string(func.args[1])
+        return attr in _MCP_CALL_ATTRS
+    return False
+
+
 def _mcp_tool_arg(node: ast.Call) -> ast.AST | None:
-    func = node.func
-    is_mcp = (
-        isinstance(func, ast.Attribute) and func.attr in _MCP_CALL_ATTRS
-    ) or (
-        isinstance(func, ast.Name) and func.id in _MCP_CALL_NAMES
-    )
-    if not is_mcp:
+    if not _is_mcp_callee(node.func):
         return None
     for keyword in node.keywords:
         if keyword.arg == "name":
@@ -727,12 +762,14 @@ async def go(session):
 built = "{}".format("place_option_order")
 converted = f"{'cancel_option_order'!s}"
 specified = f"{'review_option_order':s}"
+joined = "{a}{b}".format(a="place_", b="option_order")
 '''
     offenders = _offenders_in_source(source, "src/agentic/services/added.py")
     assert any("call 'run_scan'" in item for item in offenders)
     assert any("call 'create_scan'" in item for item in offenders)
     for name in ("place_option_order", "cancel_option_order", "review_option_order"):
         assert any(name in item for item in offenders), name
+    assert sum("place_option_order" in item for item in offenders) >= 2
 
 
 def test_annassign_setattr_match_and_broker_base_fail_the_guard():
@@ -762,3 +799,26 @@ Safe = type("Helper", (dict,), {"__getattr__": fn})
     assert any("hook Spawn.__getattr__" in item for item in offenders)
     assert not any("hook Helper." in item for item in offenders)
     assert not any("hook Safe." in item for item in offenders)
+
+
+def test_dict_call_namespace_and_getattr_call_fail_the_guard():
+    source = '''
+def fn(self, name):
+    return None
+
+class Broker:
+    pass
+
+name = "Spawn"
+Spawn = type(name, (Broker,), dict(__getattr__=fn))
+Safe = type("Helper", (dict,), dict(__getattr__=fn))
+
+async def go(session):
+    await getattr(session, "call_tool")(name="run_scan")
+    await getattr(session, "_read")("add_to_watchlist")
+'''
+    offenders = _offenders_in_source(source, "src/agentic/services/added.py")
+    assert any("hook type.__getattr__" in item for item in offenders)
+    assert not any("hook Helper." in item for item in offenders)
+    assert any("call 'run_scan'" in item for item in offenders)
+    assert any("call 'add_to_watchlist'" in item for item in offenders)

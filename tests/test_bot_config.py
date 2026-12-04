@@ -428,6 +428,30 @@ def test_two_bot_keys_and_a_trailing_comma_still_parse(monkeypatch):
     assert authenticate_bearer("solo-secret-value") == "solo"
 
 
+def test_legacy_control_pair_rejects_the_list(monkeypatch):
+    from agentic.services.bot_auth import authenticate_bearer, configured_bot_keys
+
+    monkeypatch.setenv(
+        "BOT_API_KEYS", "legacy-control:alias-secret-value,good:good-secret-value",
+    )
+    assert configured_bot_keys() == []
+    assert authenticate_bearer("alias-secret-value") is None
+    assert authenticate_bearer("good-secret-value") is None
+
+
+def test_request_id_scrubs_webhook_url_and_header(monkeypatch):
+    from agentic.services.bot_auth import safe_request_id
+
+    url = "https://alerts.example.test/hook-do-not-echo"
+    header = "header-do-not-echo"
+    monkeypatch.setenv("TRADE_ALERT_URL", url)
+    monkeypatch.setenv("TRADE_ALERT_HEADER_VALUE", header)
+    monkeypatch.setenv("BOT_API_KEYS", "grok:SuperSecretValue")
+    scrubbed = safe_request_id(f"trace-{url}-{header}", "SuperSecretValue")
+    assert url.casefold() not in scrubbed.casefold()
+    assert header.casefold() not in scrubbed.casefold()
+
+
 def test_duplicate_bot_key_id_rejects_the_list(monkeypatch):
     from agentic.services.bot_auth import configured_bot_keys
 
@@ -528,6 +552,8 @@ def test_readd_clears_per_ticker_tombstone(tmp_path, monkeypatch):
         "/api/bot/add_tickers", json={"tickers": ["KO"]}, headers=_auth(), auth=None,
     )
     assert added.status_code == 200, added.text
+    live = settings.entry.criteria_for("KO", settings.entry.criteria)
+    assert live.delta_max == 0.22
     reloaded = load_config(base)
     assert reloaded.entry.watchlist == ["KO"]
     assert reloaded.entry.per_ticker["KO"]["delta_max"] == 0.22

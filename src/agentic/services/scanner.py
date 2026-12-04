@@ -267,7 +267,7 @@ class OpportunityScanner:
             except ScanBusy:
                 log.info("Scanner cycle skipped: a scan is already running.")
             except Exception as exc:  # noqa: BLE001 — a bad scan must not kill the loop
-                self.last_error = str(exc)
+                self.last_error = type(exc).__name__
                 log.exception("Scanner cycle error: %s", exc)
                 self.audit.record(
                     AuditEventType.ERROR,

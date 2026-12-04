@@ -39,8 +39,10 @@ def configured_bot_keys() -> list[tuple[str, str]]:
 
     A comma separates pairs. A secret must not contain a comma. Any malformed
     segment rejects the whole value, so a broken secret cannot mint an extra
-    key or leave the other keys active. The log line is a count of entries and
-    problems, never the values. An empty value is "no keys", not a malformation.
+    key or leave the other keys active. A pair whose id is ``legacy-control``
+    is malformed too: that id is only the ``CONTROL_TOKEN`` alias. The log line
+    is a count of entries and problems, never the values. An empty value is
+    "no keys", not a malformation.
     """
     raw = get_secret("BOT_API_KEYS") or ""
     if not raw.strip():
@@ -61,6 +63,8 @@ def configured_bot_keys() -> list[tuple[str, str]]:
         key_id = key_id.strip()
         secret = secret.strip()
         if key_id == LEGACY_ACTOR:
+            # That id is only the CONTROL_TOKEN alias. A pair that claims it is malformed.
+            problems += 1
             continue
         if (
             not key_id
@@ -115,11 +119,15 @@ def parse_bearer_header(authorization: str | None) -> str | None:
 
 
 def safe_request_id(header: str | None, token: str | None) -> str:
-    """A request id that cannot carry a configured secret or the presented bearer."""
+    """A request id that cannot carry a secret, the webhook URL, or the header value."""
     secrets = [secret for _key_id, secret in configured_bot_keys()]
     control = get_secret("CONTROL_TOKEN")
     if is_usable_secret(control) and control:
         secrets.append(control)
+    for name in ("TRADE_ALERT_URL", "TRADE_ALERT_HEADER_VALUE"):
+        raw = get_secret(name)
+        if raw and raw.strip():
+            secrets.append(raw.strip())
     if token:
         secrets.append(token)
     if header:
