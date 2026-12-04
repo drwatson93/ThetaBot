@@ -5,9 +5,10 @@ compared with ``hmac.compare_digest`` and is never stored on the principal, logg
 or written to an audit row. An empty or unset list rejects every call.
 
 When at least one bot key is configured, a bearer that matches ``CONTROL_TOKEN`` is
-accepted as the key id ``legacy-control``. That alias does not open the API by
-itself: with no bot keys configured, every bearer is rejected, including
-``CONTROL_TOKEN``. Query-string tokens are not read here.
+accepted on ``/api/bot`` as the key id ``legacy-control``. That alias does not open
+the API by itself: with no bot keys configured, every bearer is rejected, including
+``CONTROL_TOKEN``. ``/mcp`` does not accept ``CONTROL_TOKEN`` at all; use
+``mcp_actor``. Query-string tokens are not read here.
 """
 from __future__ import annotations
 
@@ -104,6 +105,26 @@ def authenticate_bearer(token: str | None) -> str | None:
     expected = get_secret("CONTROL_TOKEN")
     if is_usable_secret(expected) and expected is not None and _eq(token, expected):
         return LEGACY_ACTOR
+    return None
+
+
+def mcp_actor(authorization: str | None, request_id_header: str | None = None) -> BotActor | None:
+    """Bot key for ``/mcp``.
+
+    ``CONTROL_TOKEN`` is not accepted, even when bot keys are configured and that
+    token would be ``legacy-control`` on ``/api/bot``. An empty ``BOT_API_KEYS``
+    rejects every bearer. The query string is not read.
+    """
+    token = parse_bearer_header(authorization)
+    if not token:
+        return None
+    for key_id, secret in configured_bot_keys():
+        if _eq(token, secret):
+            return BotActor(
+                key_id=key_id,
+                request_id=safe_request_id(request_id_header, token),
+                transport="mcp",
+            )
     return None
 
 

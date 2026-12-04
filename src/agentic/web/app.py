@@ -7,6 +7,7 @@ service runs without it.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,7 @@ from .bot import make_bot_router
 from .control import make_control_router
 from .dashboard import make_dashboard_router
 from .health import build_health
+from .mcp_server import build_mcp
 from .settings import make_settings_router
 from .webhook import make_webhook_router
 
@@ -53,7 +55,16 @@ class WebDeps:
 
 
 def create_app(deps: WebDeps) -> FastAPI:
-    app = FastAPI(title="AgenticRobinhood", version="0.1.0")
+    mcp_endpoint, mcp_sessions = build_mcp(deps)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # The bot MCP server shares this process, so pause, overlay, and the scan
+        # gate are the same objects the REST routes use.
+        async with mcp_sessions.run():
+            yield
+
+    app = FastAPI(title="AgenticRobinhood", version="0.1.0", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict:
@@ -65,4 +76,14 @@ def create_app(deps: WebDeps) -> FastAPI:
     app.include_router(make_settings_router(deps))
     app.include_router(make_bot_router(deps))
     app.include_router(make_dashboard_router(deps))
+    # Bearer gate lives on the endpoint. Both slash forms avoid a redirect that
+    # would drop the POST body. CONTROL_TOKEN is not accepted here.
+    app.add_route(
+        "/mcp", mcp_endpoint,
+        methods=["GET", "POST", "DELETE"], name="mcp", include_in_schema=False,
+    )
+    app.add_route(
+        "/mcp/", mcp_endpoint,
+        methods=["GET", "POST", "DELETE"], name="mcp-slash", include_in_schema=False,
+    )
     return app
