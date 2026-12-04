@@ -91,6 +91,13 @@ _ABSENT = (
 
 
 def _stem(name: str) -> str:
+    """Strip leading underscores only.
+
+    ``_submit_open_order`` and ``__submit_open_order`` both start with ``submit_``
+    after the strip. Underscores later in the name stay, so ``is_order_window``
+    is not a write tool. Stripping a single leading underscore would leave
+    ``__submit_open_order`` starting with ``_`` and the guard would miss it.
+    """
     return name.lstrip("_")
 
 
@@ -154,19 +161,172 @@ def _assigned_hooks(stmt: ast.AST) -> list[tuple[str, int]]:
     return found
 
 
+# Robinhood write tools whose names are not write prefixes. ``run_scan`` is also
+# the planned bot tool, so an exact-literal ban anywhere in src would block that
+# route. These four are refused only as the tool-name argument of an MCP/session
+# call (``call_tool``, ``_read``, ``_call_tool``, or the read-only guards).
+_RH_CALL_LITERALS = frozenset({
+    "add_to_watchlist",
+    "create_alert",
+    "create_scan",
+    "run_scan",
+})
+_MCP_CALL_ATTRS = frozenset({"call_tool", "_read", "_call_tool"})
+_MCP_CALL_NAMES = frozenset({"assert_mcp_tool_allowed", "require_read_only_tool"})
+
+
+def _control_flow_body(stmt: ast.AST) -> list[ast.AST]:
+    """Statements nested under ``if`` / ``try`` / loops, not under a nested function."""
+    if isinstance(stmt, ast.If):
+        return list(stmt.body) + list(stmt.orelse)
+    if isinstance(stmt, ast.Try):
+        nested = list(stmt.body) + list(stmt.orelse) + list(stmt.finalbody)
+        for handler in stmt.handlers:
+            nested.extend(handler.body)
+        return nested
+    try_star = getattr(ast, "TryStar", None)
+    if try_star is not None and isinstance(stmt, try_star):
+        nested = list(stmt.body) + list(stmt.orelse) + list(stmt.finalbody)
+        for handler in stmt.handlers:
+            nested.extend(handler.body)
+        return nested
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+        return list(stmt.body) + list(stmt.orelse)
+    return []
+
+
+def _hooks_in_body(body: list[ast.AST], rel: str, label: str) -> list[str]:
+    found: list[str] = []
+    for stmt in body:
+        for hook, lineno in _assigned_hooks(stmt):
+            found.append(f"{rel}:{lineno} hook {label}.{hook}")
+        nested = _control_flow_body(stmt)
+        if nested:
+            found.extend(_hooks_in_body(nested, rel, label))
+    return found
+
+
+def _constant_string(node: ast.AST | None) -> str | None:
+    """Fold a string built only from literals. Names and other calls stay unknown."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        return _literal_text(node.value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _constant_string(node.left)
+        right = _constant_string(node.right)
+        if left is None or right is None:
+            return None
+        return left + right
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        fmt = _constant_string(node.left)
+        if fmt is None:
+            return None
+        if isinstance(node.right, ast.Tuple):
+            parts: list[str] = []
+            for elt in node.right.elts:
+                part = _constant_string(elt)
+                if part is None:
+                    return None
+                parts.append(part)
+            try:
+                return fmt % tuple(parts)
+            except (TypeError, ValueError):
+                return None
+        arg = _constant_string(node.right)
+        if arg is None:
+            return None
+        try:
+            return fmt % arg
+        except (TypeError, ValueError):
+            return None
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+                continue
+            if isinstance(value, ast.FormattedValue):
+                if value.conversion != -1 or value.format_spec is not None:
+                    return None
+                part = _constant_string(value.value)
+                if part is None:
+                    return None
+                parts.append(part)
+                continue
+            return None
+        return "".join(parts)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join":
+        sep = _constant_string(node.func.value)
+        if sep is None or len(node.args) != 1:
+            return None
+        seq = node.args[0]
+        if not isinstance(seq, (ast.List, ast.Tuple)):
+            return None
+        bits: list[str] = []
+        for elt in seq.elts:
+            bit = _constant_string(elt)
+            if bit is None:
+                return None
+            bits.append(bit)
+        return sep.join(bits)
+    return None
+
+
+def _expr_class_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _hook_attach_offenders(node: ast.AST, rel: str, brokers_file: bool) -> list[str]:
+    """``setattr(Cls, "__getattr__", fn)``, ``Cls.__getattr__ = fn``, and ``type(...)``."""
+    found: list[str] = []
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if not isinstance(target, ast.Attribute) or target.attr not in _HOOKS:
+                continue
+            name = _expr_class_name(target.value)
+            if name and _watch_class(name, brokers_file):
+                found.append(f"{rel}:{node.lineno} hook {name}.{target.attr}")
+    if not isinstance(node, ast.Call):
+        return found
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == "setattr" and len(node.args) >= 2:
+        name = _expr_class_name(node.args[0])
+        hook = _constant_string(node.args[1])
+        if name and hook in _HOOKS and _watch_class(name, brokers_file):
+            found.append(f"{rel}:{node.lineno} hook {name}.{hook}")
+    if isinstance(func, ast.Name) and func.id == "type" and len(node.args) >= 3:
+        class_name = _constant_string(node.args[0])
+        namespace = node.args[2]
+        if class_name and _watch_class(class_name, brokers_file) and isinstance(namespace, ast.Dict):
+            for key in namespace.keys:
+                hook = _constant_string(key) if key is not None else None
+                if hook in _HOOKS:
+                    found.append(f"{rel}:{node.lineno} hook {class_name}.{hook}")
+    return found
+
+
+def _mcp_tool_arg(node: ast.Call) -> ast.AST | None:
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr in _MCP_CALL_ATTRS and node.args:
+        return node.args[0]
+    if isinstance(func, ast.Name) and func.id in _MCP_CALL_NAMES and node.args:
+        return node.args[0]
+    return None
+
+
 def _offenders_in_tree(tree: ast.AST, rel: str) -> list[str]:
     offenders: list[str] = []
     brokers_file = _is_broker_path(rel)
-    if brokers_file:
-        for stmt in tree.body:
-            for hook, lineno in _assigned_hooks(stmt):
-                offenders.append(f"{rel}:{lineno} hook module.{hook}")
+    if brokers_file and isinstance(tree, ast.Module):
+        offenders.extend(_hooks_in_body(tree.body, rel, "module"))
     for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef) or not _watch_class(node.name, brokers_file):
-            continue
-        for stmt in node.body:
-            for hook, lineno in _assigned_hooks(stmt):
-                offenders.append(f"{rel}:{lineno} hook {node.name}.{hook}")
+        if isinstance(node, ast.ClassDef) and _watch_class(node.name, brokers_file):
+            offenders.extend(_hooks_in_body(node.body, rel, node.name))
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if _is_write_identifier(node.name):
@@ -185,6 +345,16 @@ def _offenders_in_tree(tree: ast.AST, rel: str) -> list[str]:
                     offenders.append(f"{rel}:{node.lineno} alias {alias}")
         elif isinstance(node, ast.Constant) and _is_forbidden_literal(node.value):
             offenders.append(f"{rel}:{node.lineno} literal {node.value!r}")
+        elif isinstance(node, (ast.BinOp, ast.JoinedStr, ast.Call)):
+            folded = _constant_string(node)
+            if folded is not None and _is_forbidden_literal(folded):
+                offenders.append(f"{rel}:{node.lineno} literal {folded!r}")
+            if isinstance(node, ast.Call):
+                arg = _mcp_tool_arg(node)
+                tool = _constant_string(arg) if arg is not None else None
+                if tool and (tool in _RH_CALL_LITERALS or _is_forbidden_literal(tool)):
+                    offenders.append(f"{rel}:{node.lineno} call {tool!r}")
+        offenders.extend(_hook_attach_offenders(node, rel, brokers_file))
     return offenders
 
 
@@ -355,3 +525,103 @@ async def preview_weekly():
     return "outside the order window"
 '''
     assert _offenders_in_source(source, "src/agentic/services/market_hours.py") == []
+
+
+def test_constructed_write_names_fail_the_guard():
+    """Constant concat, f-strings, join, and % formatting are the same as a literal."""
+    source = '''
+place = "pla" + "ce_option_order"
+also = f"{'can'}cel_option_order"
+joined = "".join(["re", "place_option_order"])
+formatted = "%s_option_order" % "submit"
+exercise = "exer" + "cise_option"
+chained = "pla" + "ce_" + "option_order"
+'''
+    offenders = _offenders_in_source(source, "src/agentic/services/added.py")
+    for name in (
+        "place_option_order",
+        "cancel_option_order",
+        "replace_option_order",
+        "submit_option_order",
+        "exercise_option",
+    ):
+        assert any(f"literal {name!r}" in item for item in offenders), name
+    benign = 'label = "order" + " window"\n'
+    assert _offenders_in_source(benign, "src/agentic/services/added.py") == []
+
+
+def test_submit_and_exercise_prefixes_fail_the_guard():
+    source = '''
+def submit_open_order():
+    return None
+
+async def submit_close_order():
+    return None
+
+def exercise_option():
+    return None
+
+name = "exercise_option"
+'''
+    offenders = _offenders_in_source(source, "src/agentic/services/added.py")
+    assert any("function submit_open_order" in item for item in offenders)
+    assert any("function submit_close_order" in item for item in offenders)
+    assert any("function exercise_option" in item for item in offenders)
+    assert any("literal 'exercise_option'" in item for item in offenders)
+
+
+def test_getattr_attached_after_the_class_fails_the_guard():
+    source = '''
+def fn(self, name):
+    return None
+
+class RobinhoodMCPBroker:
+    pass
+
+setattr(RobinhoodMCPBroker, "__getattr__", fn)
+RobinhoodMCPBroker.__getattribute__ = fn
+
+class QuoteAdapter:
+    if True:
+        def __getattr__(self, name):
+            return None
+    try:
+        def __getattribute__(self, name):
+            return None
+    except Exception:
+        pass
+
+EvilBroker = type("EvilBroker", (), {"__getattr__": fn})
+Helper = type("Helper", (), {"__getattr__": fn})
+setattr(Helper, "__getattr__", fn)
+'''
+    offenders = _offenders_in_source(source, "src/agentic/services/added.py")
+    assert any("hook RobinhoodMCPBroker.__getattr__" in item for item in offenders)
+    assert any("hook RobinhoodMCPBroker.__getattribute__" in item for item in offenders)
+    assert any("hook QuoteAdapter.__getattr__" in item for item in offenders)
+    assert any("hook QuoteAdapter.__getattribute__" in item for item in offenders)
+    assert any("hook EvilBroker.__getattr__" in item for item in offenders)
+    assert not any("hook Helper." in item for item in offenders)
+
+
+def test_run_scan_literal_is_only_forbidden_on_mcp_calls():
+    """ThetaBot's later bot tool is also named run_scan. A bare literal must stay legal."""
+    clean = '''
+def run_scan():
+    return "run_scan"
+
+NAME = "add_to_watchlist"
+OTHER = "create_alert"
+THIRD = "create_scan"
+'''
+    assert _offenders_in_source(clean, "src/agentic/web/bot.py") == []
+    dirty = '''
+async def go(session, broker):
+    await session.call_tool("run_scan", {})
+    await broker._read("add_to_watchlist", {})
+    await broker._call_tool("create_alert", {})
+    require_read_only_tool("create_scan")
+'''
+    offenders = _offenders_in_source(dirty, "src/agentic/services/added.py")
+    for name in ("run_scan", "add_to_watchlist", "create_alert", "create_scan"):
+        assert any(f"call {name!r}" in item for item in offenders), name

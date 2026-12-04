@@ -208,11 +208,14 @@ class RobinhoodMCPBroker(ExecutionBroker):
             note = "Connected. Read-only. get_option_positions is not available."
         else:
             note = "Connected. Read-only. Orders are hard-disabled."
+        # One hard-off value feeds both flags, so they cannot drift apart.
+        # list_tools cannot turn either flag on.
+        supports_orders = False
         return BrokerCapabilities(
             name="robinhood_mcp",
-            supports_options_orders=False,
+            supports_options_orders=supports_orders,
             is_paper=False,
-            supports_equity_orders=False,
+            supports_equity_orders=supports_orders,
             notes=note,
         )
 

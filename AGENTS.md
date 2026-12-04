@@ -69,8 +69,10 @@ and have `data/rh_oauth.json`.
    ```
    The user fills in `DASHBOARD_PASSWORD` and `CONTROL_TOKEN` (long random strings). Optional
    `PAUSE_TOKEN` (a *different* long random string) lets a monitor pause via
-   `POST /control/pause-only` without receiving `CONTROL_TOKEN`. Other optional keys can stay
-   blank. Do **not** print the resulting `.env`.
+   `POST /control/pause-only` without receiving `CONTROL_TOKEN`. Optional `BOT_API_KEYS`
+   is a comma-separated list of `key-id:secret` pairs for `Authorization: Bearer` on
+   `/api/bot` (watchlist, criteria, rules). The audit row stores the key id, never the
+   secret. Leave it blank to keep `/api/bot` rejected. Do **not** print the resulting `.env`.
 
 2. **Robinhood token.** The user runs `python -m agentic.tools.rh_login` **on their desktop**,
    which writes `data/rh_oauth.json`. They copy that file to `./data/` on the server. Verify it

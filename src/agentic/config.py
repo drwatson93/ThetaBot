@@ -436,12 +436,21 @@ class Settings(BaseModel):
         return REPO_ROOT / "data" / "agentic.db"
 
 
-def _deep_merge(base: dict, patch: dict) -> dict:
-    """Recursively merge ``patch`` into ``base`` (dicts merge; scalars/lists replace)."""
+def _deep_merge(base: dict, patch: dict, _prefix: str = "") -> dict:
+    """Recursively merge ``patch`` into ``base`` (dicts merge; scalars/lists replace).
+
+    A null at ``entry.per_ticker.<SYMBOL>`` deletes that symbol. Scalar nulls still
+    replace, so a criteria gate set to null stays off. The bot writer uses the null
+    only so a symbol that also lives in the base file does not come back on reload.
+    """
     out = dict(base)
     for key, val in patch.items():
+        path = f"{_prefix}.{key}" if _prefix else str(key)
+        if val is None and path.startswith("entry.per_ticker."):
+            out.pop(key, None)
+            continue
         if isinstance(val, dict) and isinstance(out.get(key), dict):
-            out[key] = _deep_merge(out[key], val)
+            out[key] = _deep_merge(out[key], val, path)
         else:
             out[key] = val
     return out

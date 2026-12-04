@@ -21,6 +21,7 @@ from ..store.positions import PositionStore
 from ..store.signals import SignalStore
 from ..store.trade_journal import TradeJournalStore
 from ..store.tv_indicators import TVIndicatorStore
+from .bot import make_bot_router
 from .control import make_control_router
 from .dashboard import make_dashboard_router
 from .health import build_health
@@ -62,5 +63,6 @@ def create_app(deps: WebDeps) -> FastAPI:
     app.include_router(make_webhook_router(deps))
     app.include_router(make_control_router(deps))
     app.include_router(make_settings_router(deps))
+    app.include_router(make_bot_router(deps))
     app.include_router(make_dashboard_router(deps))
     return app
