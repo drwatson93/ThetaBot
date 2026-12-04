@@ -94,7 +94,7 @@ def test_merge_financials_negative_gross_profit():
 # --- BrokerCompanyDataProvider ------------------------------------------------------------------
 
 class _FakeBroker:
-    """Dispatches _call_tool by tool name to canned fundamentals/financials payloads."""
+    """Dispatches _read by tool name to canned fundamentals/financials payloads."""
     def __init__(self, tools, *, fund=None, fin=None, raise_exc=None, connected=True):
         self._connected = connected
         self._tools = list(tools)

@@ -272,6 +272,7 @@ def make_control_router(deps: "WebDeps") -> APIRouter:
             "broker": caps.name,
             "is_paper": caps.is_paper,
             "supports_options_orders": caps.supports_options_orders,
+            "supports_equity_orders": False,
             "notes": getattr(caps, "notes", None),
         }
         try:

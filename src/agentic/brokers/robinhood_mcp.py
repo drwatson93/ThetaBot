@@ -44,8 +44,8 @@ MCP_URL = "https://agent.robinhood.com/mcp/trading"
 # i_understand_live_trading. The only way to turn this off is to edit this file
 # and redeploy. When True, assert_mcp_tool_allowed refuses every MCP tool that
 # is not on READ_ONLY_MCP_TOOLS — including unknown / newly added write tools.
-# _read calls that guard first, then rejects any name outside the same set with
-# no off switch.
+# _read calls that guard first, then require_read_only_tool, which rejects any
+# name outside the same set with no off switch.
 ORDERS_HARD_DISABLED = True
 REAL_ORDERS_LOCK_LABEL = "Real orders: HARD DISABLED in code"
 
@@ -85,6 +85,24 @@ def assert_mcp_tool_allowed(name: str) -> None:
         return
     log.error(
         "ORDERS_HARD_DISABLED: refusing Robinhood MCP tool %r before any network call "
+        "(not on the read-only allowlist).",
+        name,
+    )
+    raise RobinhoodWriteBlocked(
+        f"ORDERS_HARD_DISABLED: refusing Robinhood MCP tool {name!r}"
+    )
+
+
+def require_read_only_tool(name: str) -> None:
+    """Reject any tool name that is not an exact ``READ_ONLY_MCP_TOOLS`` entry.
+
+    No ``ORDERS_HARD_DISABLED`` branch. Callers run this before opening a
+    session, so patching the lock off does not let a write name through.
+    """
+    if name in READ_ONLY_MCP_TOOLS:
+        return
+    log.error(
+        "Refusing Robinhood MCP tool %r before any network call "
         "(not on the read-only allowlist).",
         name,
     )
@@ -514,19 +532,12 @@ class RobinhoodMCPBroker(ExecutionBroker):
     async def _read(self, name: str, arguments: dict[str, Any]) -> Any:
         """Read one allowlisted tool. Any other name raises before a session exists.
 
-        The lock runs first. The membership test has no flag: turning
-        ``ORDERS_HARD_DISABLED`` off would not let another name through.
+        The lock runs first. ``require_read_only_tool`` repeats the exact-name
+        check with no flag, so turning ``ORDERS_HARD_DISABLED`` off does not
+        let another name through.
         """
         assert_mcp_tool_allowed(name)
-        if name not in READ_ONLY_MCP_TOOLS:
-            log.error(
-                "Refusing Robinhood MCP tool %r before any network call "
-                "(not on the read-only allowlist).",
-                name,
-            )
-            raise RobinhoodWriteBlocked(
-                f"ORDERS_HARD_DISABLED: refusing Robinhood MCP tool {name!r}"
-            )
+        require_read_only_tool(name)
         async with self._session() as session:
             result = await session.call_tool(name, arguments=arguments)
         if getattr(result, "isError", False):
