@@ -1,4 +1,4 @@
-# ThetaBot — one container: scanner, alert webhook, dashboard. No orders.
+# ThetaBot — one container: scanner, alert webhook, JSON API. No orders.
 # Deploy on any Docker host (e.g. a Hostinger VPS):  docker compose up -d --build
 services:
   agentic:

@@ -30,7 +30,7 @@ It screens cash-secured puts on stocks you'd be happy to own and covered calls o
 8. [Step 3 — Install & deploy](#step-3--install--deploy)
 9. [Step 4 — First run](#step-4--first-run)
 10. [Configuration reference](#configuration-reference)
-11. [Accessing your dashboard securely](#accessing-your-dashboard-securely)
+11. [Accessing the JSON API](#accessing-the-json-api)
 12. [Optional integrations (Alpaca / TradingView)](#optional-integrations-for-different-setups)
 13. [Operating the bot](#operating-the-bot)
 14. [Safety & risk controls](#safety--risk-controls)
@@ -52,7 +52,7 @@ A person who acts on an alert can still be assigned. Use 7–14 day expirations 
 | **Scanner** | During the scan window: screen, size, and POST one alert per new CSP or covered call. |
 | **Score** | Mark each open alert taken, stale, or expired. One exit webhook per held short. One scorecard row is created with the alert and graded after expiry. |
 | **Monitor** | Price positions already on the account and send a close signal. It does not submit an order. |
-| **Dashboard** | Password-protected page: health, positions, the decision log, setups, the weekly brief, and config edits. |
+| **Ops JSON** | `/health` is public. The view-only login reads ops, scan status, alerts, audit, positions, and decisions. The owner login can still edit config. There is no HTML page. |
 
 One Docker container. State is a SQLite file plus the login token on a persistent volume. Chains, quotes, greeks, IV, open interest, and daily bars come from the Robinhood login (`market_data: robinhood` in the example config). No separate data subscription. Pause mutes new alert webhooks.
 
@@ -72,7 +72,7 @@ You do **not** need: an Alpaca account, a TradingView subscription, a paid marke
 Desktop:   run the one-time Robinhood login  →  produces data/rh_oauth.json
 Hostinger: create a VPS (Ubuntu) → install Docker
 VPS:       clone this repo → add your secrets + config → upload rh_oauth.json → docker compose up
-Browser:   open the dashboard → verify health → confirm it is scanning
+Checks:    curl /health (public) and the ops JSON with the view-only login
 ```
 
 ---
@@ -168,7 +168,7 @@ On the VPS:
    Fill in — at minimum:
 
    ```ini
-   # Dashboard login (pick your own — you'll use these to open the web UI)
+   # Owner login for the JSON and control API (there is no web page)
    DASHBOARD_USER=admin
    DASHBOARD_PASSWORD=change-this-to-something-strong
 
@@ -237,17 +237,17 @@ On the VPS:
 
 ## Step 4 — First run
 
-1. **Open the dashboard via SSH tunnel** (port 8000 is bound to localhost only): `ssh -L 8000:localhost:8000 user@YOUR_VPS` then `http://localhost:8000` — log in with the `DASHBOARD_USER` / `DASHBOARD_PASSWORD` you set.
-2. **Confirm health:** the top banner should show the broker connected. Check `http://localhost:8000/health` returns `ok` and `orders_hard_disabled: true`.
+1. **Open an SSH tunnel** (port 8000 is bound to localhost only): `ssh -L 8000:localhost:8000 user@YOUR_VPS`.
+2. **Confirm health:** `curl -s http://localhost:8000/health` returns `ok`, `orders_hard_disabled: true`, a `scanner` object, `real_orders`, `paused`, `robinhood_connected`, and `feed_age_seconds`. No login. Ops checks use the view-only login on `GET /api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`.
 3. **Let it scan.** It records CSP and covered-call alerts. It does not place orders. Read the decision log — make sure its choices make sense to *you*.
 4. **Add HTTPS.** Exposing a password over plain `http://` is risky. The simplest option is to put **Caddy** in front for automatic HTTPS with a domain you point at the VPS — see the wiki/`docs/`. At minimum, restrict port 8000 with a firewall to your own IP.
 5. **Old keys are ignored.** `mode` and `i_understand_live_trading` in an old `config.yaml` are ignored.
 
 ---
 
-## Accessing your dashboard securely
+## Accessing the JSON API
 
-The dashboard runs on your server at port **8000**. **You do not need a domain or a website.** Pick the access method that fits — simplest to most polished:
+The API runs on your server at port **8000**. There is no HTML page. **You do not need a domain or a website.** `/health` is public. The view-only Basic login (`VIEWER_USER` / `VIEWER_PASSWORD`) reads the ops JSON. The owner login can change config and pause. Pick the access method that fits — simplest to most polished:
 
 ### 1. Direct IP — not the default
 Port 8000 is bound to `127.0.0.1` only. `http://YOUR_VPS_IP:8000` will not work unless you deliberately republish the port. Prefer the SSH tunnel or Cloudflare Tunnel below.
@@ -257,7 +257,14 @@ Nothing to install, no open ports. From your computer:
 ```bash
 ssh -L 8000:localhost:8000 root@YOUR_VPS_IP
 ```
-Then open `http://localhost:8000` while that SSH session is running. The dashboard is never reachable from the public internet — the most private option, and it costs nothing.
+Then, while that SSH session is running:
+
+```bash
+curl -s http://localhost:8000/health
+curl -s -u "$VIEWER_USER:$VIEWER_PASSWORD" http://localhost:8000/api/ops
+```
+
+The API is never reachable from the public internet — the most private option, and it costs nothing.
 
 ### 3. Cloudflare Tunnel — best for always-on access (HTTPS, no open ports) ✅ packaged
 A persistent, encrypted URL you can hit from anywhere (including your phone), with **no inbound ports open on your VPS**. It's built in — just enable it:
@@ -277,7 +284,7 @@ Prefer to self-host HTTPS like a classic web app? Point a domain at the VPS and 
 
 ## Configuration reference
 
-`config.yaml` (hot-reloadable via the dashboard). Key sections:
+`config.yaml` (the owner login can hot-reload edits through `POST /api/config`). Key sections:
 
 ```yaml
 # mode and i_understand_live_trading are ignored if an old file still has them
@@ -324,9 +331,9 @@ rules:                           # each rule needs rule_type (required by the co
       profit_pct: 0.5            # alert once 50% of the credit is captured
 ```
 
-### Exit rules from the dashboard
+### Exit rules
 
-The owner login can tune exit rules on the dashboard **Rules** tab. The view-only login sees the same numbers and cannot save (the server returns 403). Each rule has an on/off switch. The number fields are:
+The owner login tunes exit rules with `POST /api/config`. The view-only login can read JSON and cannot save (the server returns 403). Each rule has an on/off switch. The number fields are:
 
 | Field | Rule | Allowed |
 |---|---|---|
@@ -336,11 +343,11 @@ The owner login can tune exit rules on the dashboard **Rules** tab. The view-onl
 
 **Stop-loss triggers.** `null` means that trigger is off. `0` is not off (it would trip immediately) and is rejected. Turning off `loss_mult` leaves `delta_stop` active, and the other way around. Turning **both** triggers off while the rule stays enabled is rejected — disable the rule itself (`enabled: false`) to turn stop-loss off. You can turn the rule back on later and set either trigger again.
 
-Saving posts the full rules list plus the signature of the rules the form was loaded from. The page shows old → new and locks the inputs until you confirm or cancel. On confirm it reads the form again and refuses to post if that differs from the diff you reviewed. The list must be the same rules that are already running: same names, same `rule_type`, same order. Adding, removing, or retyping a rule is rejected and nothing is changed. If another save landed first, the server returns 409, changes nothing, and the page tells you to reload. Fields this form does not edit stay as they are. `match` is display-only: a TradingView alert always tries an exact contract, then the underlying.
+Saving posts the full rules list plus `rules_base`, the signature of the rules that were loaded. The list must be the same rules that are already running: same names, same `rule_type`, same order. Adding, removing, or retyping a rule is rejected and nothing is changed. If another save landed first, the server returns 409 and changes nothing. Fields this request does not edit stay as they are. `match` is display-only: a TradingView alert always tries an exact contract, then the underlying.
 
 A successful save that actually changes a value is applied in place, written to the data-disk overlay (it overrides `config.yaml`), and recorded as a `CONFIG_EDIT` audit row. Changed fields are stored as `rules.<name>.<field>: {old, new}` — for example `rules.stop-loss.params.loss_mult` from `2.0` to `null`. A save whose leaf diff is empty writes no `CONFIG_EDIT` row, so a no-op does not ping Watchman. Every real change still does.
 
-The monitor reloads these rules on its next poll. A disabled profit-target or stop-loss rule is not evaluated. Turning **tv-signal** off is read on the next cycle. An alert that arrives while it is off is stored expired, and any still-new alerts are expired every cycle, including outside the scan window. The processor checks the rule again before each alert in a batch, so turning it back on does not replay them. A later alert is recorded only. This screen does not place an order. `ORDERS_HARD_DISABLED` stays on.
+The monitor reloads these rules on its next poll. A disabled profit-target or stop-loss rule is not evaluated. Turning **tv-signal** off is read on the next cycle. An alert that arrives while it is off is stored expired, and any still-new alerts are expired every cycle, including outside the scan window. The processor checks the rule again before each alert in a batch, so turning it back on does not replay them. A later alert is recorded only. This does not place an order. `ORDERS_HARD_DISABLED` stays on.
 
 Tune the yield floor and delta band to your own risk tolerance. Higher `min_annualized_yield` = fewer, richer, higher-IV trades; lower = more, thinner ones. The defaults above are the ones that survived a real-option-print backtest under both fair and worst-case fills; **[docs/backtests.md](docs/backtests.md)** lists every lever tested, what held up, and what did not.
 
@@ -394,18 +401,13 @@ If no fresh alert has arrived for a symbol, these gates simply **don't apply** (
 
 ## Operating the bot
 
-- **Dashboard** (`/`) -- tabbed and mobile-friendly:
-  - **Overview:** health, open positions, realized/unrealized P&L (this week **and** all-time), win rate, the reason behind each close, and **Ready to add** (tier names the account can now afford).
-  - **Watchlist:** the daily read on every name you watch. **Setups today** labels each name from completed daily bars -- *washout* (oversold), *quiet base*, *support test*, *coiling* (volatility squeeze), *breakout* / *breakdown* (confirmed on volume) -- plus a column for today's unfinished bar breaking a range or support right now. Labels carry a put-seller bias (favorable / avoid / neutral). Below it, **Which setups have edge here** scores every fire on what actually happened 5 and 10 bars later on *your* names (hit rate, average move, worst 10-day dip), and **Per-name risk profile** measures, for each name, how often a put a given expected-move cushion below spot was touched or finished in the money over the last year, and suggests a wider cushion for names that run hot. Every watchlist add is profiled automatically. Endpoints: `/api/setups`, `/api/setups/accuracy`, `/api/risk-profile`.
-  - **Brief:** the **Weekly tactical brief** (`/api/brief`) -- market backdrop, this week's catalysts, setups firing, per-name expected-move **cushion** (strike distance in option-implied moves), earnings-inside-the-contract flags, open-position **management** (roll window / moneyness), and **assignment capacity** (collateral if every short put were assigned vs. buying power). Every generated brief is **saved**: the tab opens on the latest one, a picker lists earlier ones (`/api/briefs`, `/api/briefs/{id}`), and **Generate new** builds a fresh one. Descriptive only -- not advice.
-  - **Tuning:** change config from your phone, with no SSH and no restart. Multi-CSP cap, the entry gates, the **market regime** block (confirmed-downtrend skip), **setup gates** (`avoid_setups` / `require_setups`, a *prefer setups* ranking tilt, a put-seller preset that avoids the breakout family, and *apply suggested cushions* from the risk profile), the delta band, and per-ticker overrides, each schema-validated and persisted to a writable overlay (safety-critical keys stay locked). All setup gates are **off by default** and only ever tighten.
-  - **On a phone** the tabs sit in a bottom bar within thumb reach, every card folds on a tap (remembered per device), and wide tables keep their first column pinned while you scroll sideways.
+- **Ops JSON** (no HTML page). `/health` is public and reports `orders_hard_disabled`, `real_orders`, `paused`, `robinhood_connected`, `scanner`, and `feed_age_seconds`. The view-only Basic login reads `GET /api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`. The same login cannot POST. Other JSON reads stay available to that login too, including setups (`/api/setups`, `/api/setups/accuracy`, `/api/risk-profile`), the weekly brief (`/api/brief`, `/api/briefs`, `/api/briefs/{id}`), and stats (`/api/stats`). The owner login edits config with `POST /api/config` (multi-CSP cap, entry gates, the market-regime block, setup gates, the delta band, and per-ticker overrides). Safety-critical keys stay locked. Setup gates are **off by default** and only ever tighten.
 - **Buying power:** CSP size uses the broker's buying-power figure.
-- **Ready to add** (`entry.watchlist_tiers`, optional): list quality names with the collateral one contract needs; once the account can hold one under the per-name cap, they show up on the Overview and Tuning tabs with an **Add** button that carries their `per_ticker` overrides. The bot never adds names on its own (`GET /api/tiers`).
-- **Assignment clock** (`cc_below_basis_after_days`, opt-in, per ticker): by default calls are never sold below cost basis, which on volatile names can park capital for months. With a clock set, shares still under water that many days after assignment may be written against below basis inside a 5-10% OTM band, so the capital turns over. The holdings table shows each name's days held and whether below-basis calls are allowed.
+- **Ready to add** (`entry.watchlist_tiers`, optional): list quality names with the collateral one contract needs. `GET /api/tiers` reports which names the account can hold under the per-name cap. The bot never adds names on its own.
+- **Assignment clock** (`cc_below_basis_after_days`, opt-in, per ticker): by default calls are never sold below cost basis, which on volatile names can park capital for months. With a clock set, shares still under water that many days after assignment may be written against below basis inside a 5-10% OTM band, so the capital turns over. `GET /api/holdings` reports each name's shares and clock.
 - **Open interest:** `GET /api/option-oi?symbol=AAA` returns the full call+put chain with OI, volume, IV and greeks (Robinhood-sourced; Alpaca's snapshots carry no OI).
-- **Pause / resume:** pause mutes new alert webhooks. Resume needs the dashboard login or `CONTROL_TOKEN`. A monitoring bot can pause (only) with `POST /control/pause-only?token=$PAUSE_TOKEN&reason=...` — that token cannot resume. A bot key can pause with `POST /api/bot/pause_scanner` and can resume only a pause that a bot key made (`POST /api/bot/resume_scanner`). An owner or safety pause returns 409.
-- **Bot API** (`/api/bot`, optional): set `BOT_API_KEYS` to comma-separated `key-id:secret` pairs. A comma separates pairs; a secret must not contain a comma, or the whole value is ignored and every bot call is rejected. Call with `Authorization: Bearer <secret>` (not `?token=`). A configured key can read and edit the watchlist, criteria, sizing, macro flags, and exit-rule numbers. It can also `POST /api/bot/run_scan` (one scan at a time; another request within 300 seconds is 429; `force: true` still only reads and still holds webhooks while paused), `GET /api/bot/scan_status`, `GET /api/bot/hits`, `GET /api/bot/hits/{id}`, `POST /api/bot/test_webhook`, and `GET /api/bot/health`. `GET /health` stays open for the process check. The overlay file stays the source of truth. Audit rows store the key id, never the secret, and never the webhook URL. An empty `BOT_API_KEYS` rejects every bot call. The key is not a dashboard login, and it cannot place, cancel, or read orders. Viewer Basic on the HTML pages is unchanged.
+- **Pause / resume:** pause mutes new alert webhooks. Resume needs the owner login or `CONTROL_TOKEN`. A monitoring bot can pause (only) with `POST /control/pause-only?token=$PAUSE_TOKEN&reason=...` — that token cannot resume. A bot key can pause with `POST /api/bot/pause_scanner` and can resume only a pause that a bot key made (`POST /api/bot/resume_scanner`). An owner or safety pause returns 409. The view-only login cannot pause or resume.
+- **Bot API** (`/api/bot`, optional): set `BOT_API_KEYS` to comma-separated `key-id:secret` pairs. A comma separates pairs; a secret must not contain a comma, or the whole value is ignored and every bot call is rejected. Call with `Authorization: Bearer <secret>` (not `?token=`). A configured key can read and edit the watchlist, criteria, sizing, macro flags, and exit-rule numbers. It can also `POST /api/bot/run_scan` (one scan at a time; another request within 300 seconds is 429; `force: true` still only reads and still holds webhooks while paused), `GET /api/bot/scan_status`, `GET /api/bot/hits`, `GET /api/bot/hits/{id}`, `POST /api/bot/test_webhook`, and `GET /api/bot/health`. `GET /health` stays open for the process check. The overlay file stays the source of truth. Audit rows store the key id, never the secret, and never the webhook URL. An empty `BOT_API_KEYS` rejects every bot call. The key is not the owner or viewer login, and it cannot place, cancel, or read orders. Viewer Basic still reads the ops JSON and is refused (403) on writes.
 - **Bot MCP** (`/mcp`): the same key, on the same process, so pause, the overlay, and the scan gap are shared with `/api/bot`. Point an MCP client at `http://HOST/mcp` and send `Authorization: Bearer <secret>`. Do not put the secret in the query string. `CONTROL_TOKEN` is not accepted on `/mcp` (on `/api/bot` it is still the `legacy-control` actor when `BOT_API_KEYS` is set). An empty `BOT_API_KEYS` rejects every MCP call with 401. The tools are the bot catalog: watchlist, criteria, rules, audit, pause, resume, one scan, hits, a webhook test, and health. ThetaBot only alerts and cannot trade. A bot can resume only a pause that a bot key made. Another scan within 300 seconds — from REST or MCP — is rate limited.
 - **Logs:** `docker compose logs -f` on the VPS.
 - **Updating:** `git pull && docker compose up -d --build`.
@@ -428,10 +430,10 @@ None of this removes market risk. A sharp gap down on a held name is still a rea
 
 | Symptom | Check |
 |---|---|
-| Dashboard won't load | `docker compose ps` (is it running?), firewall allows port 8000, correct IP. |
-| Banner shows "degraded"/broker down | `rh_oauth.json` present in `data/`? Token still valid? Re-run `rh_login` on desktop and re-upload. |
+| `/health` fails | `docker compose ps` (is it running?) and `docker compose logs`. |
+| `robinhood_connected` is false | `rh_oauth.json` present in `data/`? Token still valid? Re-run `rh_login` on desktop and re-upload. |
 | No alerts firing | Normal if nothing clears your criteria. Lower `min_annualized_yield` or check the decision log for the gate that's rejecting. |
-| "paused" and no webhooks | Pause is on — check `/api/ops` for the reason; resume from the dashboard. |
+| "paused" and no webhooks | Pause is on — check `/api/ops` for the reason; resume with the owner login or `CONTROL_TOKEN`. |
 | Token stopped refreshing | Re-run the desktop `rh_login` and re-upload `rh_oauth.json`. |
 
 ## Disclaimer & license

@@ -50,10 +50,10 @@ src/agentic/            # the application (package is "agentic")
   marketdata/alpaca_md.py     # optional alternative data source
   brokers/robinhood_mcp.py    # read-only Robinhood connection; order lock is in this file
   config.py               # settings and defaults
-  web/dashboard.py        # web dashboard and JSON API
+  web/dashboard.py        # read-only JSON API (no HTML page)
   web/mcp_server.py       # bot MCP server at /mcp; calls the bot services, never the broker
 config.example.yaml     # copy to config.yaml
-.env.example            # copy to .env — dashboard login and tokens
+.env.example            # copy to .env — owner login, viewer login, and tokens
 docker-compose.yml      # bind-mounts ./data and ./config.yaml
 tests/                  # pytest suite
 ```
@@ -110,8 +110,11 @@ and have `data/rh_oauth.json`.
    docker compose logs --tail=50
    ```
    Expect `/health` → `{"status":"ok","orders_hard_disabled":true,...}` plus a `scanner` object,
-   and logs showing the broker connected and a scan loop starting. The dashboard is localhost-only:
-   `ssh -L 8000:localhost:8000 user@server`, then `http://localhost:8000`.
+   `real_orders`, `paused`, `robinhood_connected`, and `feed_age_seconds`. There is no HTML
+   page. Ops checks use the JSON endpoints with the view-only Basic login:
+   `/api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`,
+   `/api/decisions`. `/health` stays public. Port 8000 is localhost-only:
+   `ssh -L 8000:localhost:8000 user@server`, then curl those URLs.
 
 6. **Run the tests** (optional — proves the clone is coherent):
    ```bash
@@ -119,7 +122,7 @@ and have `data/rh_oauth.json`.
    ```
 
 7. **Leave the order lock alone.** Confirm `/health` still reports `orders_hard_disabled: true`.
-   Recommend HTTPS in front of the dashboard (README Step 4).
+   Recommend HTTPS in front of the JSON API (README, accessing the API).
 
 ## Choosing a data source (if the user asks)
 
@@ -139,7 +142,7 @@ and have `data/rh_oauth.json`.
 | Recent logs | `docker compose logs --tail=100 -f` |
 | Restart after a config change | `docker compose up -d` |
 | Update to latest | `git pull && docker compose up -d --build` |
-| Mute new alert webhooks | pause from the dashboard, `POST /control/pause-only`, or `POST /api/bot/pause_scanner` |
+| Mute new alert webhooks | owner `POST /control/pause`, `POST /control/pause-only`, or `POST /api/bot/pause_scanner` |
 | Bot scan, hits, health | `curl -s -H "Authorization: Bearer $BOT_KEY" http://localhost:8000/api/bot/scan_status` |
 | Bot MCP | MCP client at `http://localhost:8000/mcp` with `Authorization: Bearer $BOT_KEY`. `CONTROL_TOKEN` and `?token=` are not accepted. |
 
@@ -148,9 +151,9 @@ and have `data/rh_oauth.json`.
 | Symptom | Likely cause → fix |
 |---|---|
 | `/health` fails / container restarts | `docker compose logs`; usually a `.env` or `config.yaml` typo. |
-| Banner "degraded" / broker not connected | `data/rh_oauth.json` missing or expired → user re-runs desktop `rh_login` and re-uploads. |
-| No alerts | normal if nothing clears the screen; check the decision log, or lower `entry.criteria.min_annualized_yield`. |
-| Paused, no webhooks | pause is on → check `/api/ops`. Resume from the dashboard. Unsent alerts stay pending. |
+| `robinhood_connected` false | `data/rh_oauth.json` missing or expired → user re-runs desktop `rh_login` and re-uploads. |
+| No alerts | normal if nothing clears the screen; check `/api/decisions`, or lower `entry.criteria.min_annualized_yield`. |
+| Paused, no webhooks | pause is on → check `/api/ops`. Resume with the owner login or `CONTROL_TOKEN`. A bot key can resume only a pause that a bot key made. Unsent alerts stay pending. |
 
 ## What NOT to do
 

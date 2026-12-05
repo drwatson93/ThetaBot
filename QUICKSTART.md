@@ -38,11 +38,13 @@ Old `mode` and `i_understand_live_trading` keys are ignored.
 cd ~/ThetaBot && docker compose up -d --build
 ```
 
-## 5. Open the dashboard
+## 5. Check health and the ops JSON
 ```bash
-ssh -L 8000:localhost:8000 root@YOUR_VPS_IP     # then open http://localhost:8000
+ssh -L 8000:localhost:8000 root@YOUR_VPS_IP
+curl -s http://localhost:8000/health
+curl -s -u VIEWER_USER:VIEWER_PASSWORD http://localhost:8000/api/ops
 ```
-For an always-on URL, see **README → Accessing your dashboard securely**.
+There is no HTML page. `/health` is public. The view-only login reads `/api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`. For an always-on URL, see **README → Accessing the JSON API**.
 
 ## 6. Confirm it is scanning
-Open `http://localhost:8000/health`. You want `"orders_hard_disabled":true`, `"practice":true`, and a `scanner` object. Edit `config.yaml` to change the watchlist, then `docker compose up -d`.
+`/health` should show `"orders_hard_disabled":true`, `"practice":true`, and a `scanner` object. Edit `config.yaml` to change the watchlist, then `docker compose up -d`.

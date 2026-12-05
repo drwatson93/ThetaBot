@@ -363,22 +363,6 @@ def test_post_config_audits_leaf_old_new(client):
     assert PAUSE not in blob
 
 
-def test_dashboard_settings_use_owner_login(client):
-    c, *_ = client
-    html = c.get("/").text
-    assert 'const ROLE = "owner";' in html
-    assert 'id="wl-token"' not in html
-    assert 'id="tn-token"' not in html
-    assert 'id="al-token"' not in html
-    assert 'id="tn-tr-save"' not in html
-    assert "Wrong CONTROL_TOKEN (unauthorized)." not in html
-    assert "/api/config?token=" not in html
-    assert "Dashboard is read-only. Edit config.yaml and restart." not in html
-    assert "from_overlay" in html
-    assert "view-only login" in html
-    assert "postConfig({tax_reserve" not in html
-
-
 def test_save_overlay_replaces_atomically(tmp_path, monkeypatch):
     path = tmp_path / "overlay.yaml"
     path.write_text("entry:\n  watchlist: [AAA]\n", encoding="utf-8")

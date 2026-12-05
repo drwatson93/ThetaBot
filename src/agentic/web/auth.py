@@ -1,11 +1,10 @@
-"""HTTP Basic Auth gate for the dashboard + data/control endpoints.
+"""HTTP Basic Auth gate for the JSON and control endpoints.
 
-Two logins, one Basic realm:
+Two logins, one Basic realm. There is no HTML page.
 
-* **owner** — ``DASHBOARD_USER`` / ``DASHBOARD_PASSWORD``. Full dashboard, including every
-  mutation. No extra token prompt in the browser.
-* **viewer** — ``VIEWER_USER`` / ``VIEWER_PASSWORD`` (optional; unset = disabled). GET pages
-  and ``/api/*`` JSON reads only. Every non-GET (except ``/control/pause-only``) returns 403.
+* **owner** — ``DASHBOARD_USER`` / ``DASHBOARD_PASSWORD``. JSON reads and every mutation.
+* **viewer** — ``VIEWER_USER`` / ``VIEWER_PASSWORD`` (optional; unset = disabled). JSON
+  reads only. Every non-GET (except ``/control/pause-only``) returns 403.
 
 ``CONTROL_TOKEN`` remains an alternative credential for scripted owner calls (query
 ``?token=``). ``PAUSE_TOKEN`` is unrelated: it only authorizes ``POST /control/pause-only``.

@@ -15,7 +15,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 from agentic.brokers.robinhood_mcp import READ_ONLY_MCP_TOOLS
 from agentic.domain.enums import AuditEventType
-from agentic.web.mcp_server import BOT_MCP_TOOL_NAMES, BOT_MCP_TOOLS, shape_mcp_payload
+from agentic.web.mcp_server import (
+    BOT_MCP_TOOL_NAMES, BOT_MCP_TOOLS, _pattern_match, mcp_security_settings, shape_mcp_payload,
+)
 from tests.conftest import TEST_CONTROL_TOKEN
 from tests.test_bot_scan import (
     ACCOUNT, HEADER_VALUE, KEY_ID, SECRET, WEBHOOK_URL, _Book, _auth, _close_window, _wire,
@@ -352,3 +354,187 @@ async def test_tool_responses_omit_account_balance_and_webhook(tmp_path, monkeyp
     # The public health route stays open. The tool is the one that required a key.
     public = client.get("/health", auth=None)
     assert public.status_code == 200
+
+
+def _no_location(response, secret: str) -> None:
+    assert response.status_code == 401
+    assert "location" not in {name.lower() for name in response.headers}
+    assert secret not in response.text
+    for value in response.headers.values():
+        assert secret not in value
+
+
+def test_mcp_get_and_delete_without_bearer_are_401(tmp_path, monkeypatch):
+    client, *_ = _wire(tmp_path, monkeypatch, book=None)
+    for method in ("GET", "DELETE"):
+        response = client.request(method, "/mcp", auth=None, follow_redirects=False)
+        _no_location(response, SECRET)
+    forged = "forged-session-id"
+    for method in ("GET", "POST", "DELETE"):
+        response = client.request(
+            method,
+            "/mcp",
+            headers={"Mcp-Session-Id": forged},
+            auth=None,
+            follow_redirects=False,
+        )
+        _no_location(response, SECRET)
+        assert forged not in response.text
+        assert "location" not in {name.lower() for name in response.headers}
+
+
+@pytest.mark.asyncio
+async def test_loose_mcp_paths_reject_without_redirect_or_query_echo(tmp_path, monkeypatch):
+    client, *_ = _wire(tmp_path, monkeypatch, book=None)
+    app = client.app
+    paths = ("/mcp//", "/mcp/extra", "/mcp/foo/bar", "/mcpextra")
+
+    async def _call(path: str, headers: list[tuple[bytes, bytes]]) -> list[dict]:
+        messages: list[dict] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": f"token={SECRET}".encode("ascii"),
+            "headers": headers,
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        }
+        await app(scope, receive, send)
+        return messages
+
+    def _start(messages: list[dict]) -> dict:
+        return next(message for message in messages if message["type"] == "http.response.start")
+
+    for path in paths:
+        messages = await _call(path, [(b"host", b"testserver")])
+        start = _start(messages)
+        assert start["status"] == 401, path
+        blob = b"".join(
+            message.get("body", b"") for message in messages if message["type"] == "http.response.body"
+        )
+        assert SECRET.encode() not in blob
+        for key, value in start["headers"]:
+            assert key.lower() != b"location"
+            assert SECRET.encode() not in value
+
+        authed = await _call(path, [
+            (b"host", b"testserver"),
+            (b"authorization", f"Bearer {SECRET}".encode("ascii")),
+        ])
+        start = _start(authed)
+        assert start["status"] == 404, path
+        for key, value in start["headers"]:
+            assert key.lower() != b"location"
+            assert SECRET.encode() not in value
+            assert b"token=" not in value
+
+    control = await _call("/mcp//", [
+        (b"host", b"testserver"),
+        (b"authorization", f"Bearer {TEST_CONTROL_TOKEN}".encode("ascii")),
+    ])
+    assert _start(control)["status"] == 401
+
+
+def test_dns_rebinding_defaults_and_env_override(monkeypatch):
+    monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("MCP_ALLOWED_ORIGINS", raising=False)
+    settings = mcp_security_settings()
+    assert settings.enable_dns_rebinding_protection is True
+    assert "*.onrender.com" in settings.allowed_hosts
+    assert "localhost" in settings.allowed_hosts
+    assert "testserver" in settings.allowed_hosts
+    assert "test" in settings.allowed_hosts
+    assert "https://*.onrender.com" in settings.allowed_origins
+    assert _pattern_match("thetabot.onrender.com", "*.onrender.com")
+    assert _pattern_match("thetabot.onrender.com:443", "*.onrender.com")
+    assert not _pattern_match("onrender.com", "*.onrender.com")
+    assert not _pattern_match("notonrender.com", "*.onrender.com")
+    assert not _pattern_match("evil.onrender.com.attacker.test", "*.onrender.com")
+    assert _pattern_match("https://thetabot.onrender.com", "https://*.onrender.com")
+    assert not _pattern_match("http://thetabot.onrender.com", "https://*.onrender.com")
+    assert _pattern_match("localhost:8000", "localhost:*")
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "only.example")
+    monkeypatch.setenv("MCP_ALLOWED_ORIGINS", "https://only.example")
+    replaced = mcp_security_settings()
+    assert replaced.allowed_hosts == ["only.example"]
+    assert replaced.allowed_origins == ["https://only.example"]
+
+
+@pytest.mark.asyncio
+async def test_dns_rebinding_rejects_other_hosts_and_allows_render(tmp_path, monkeypatch):
+    client, *_ = _wire(tmp_path, monkeypatch, book=None)
+    app = client.app
+
+    async def _post(base_url: str, *, bearer: bool):
+        headers = {"content-type": "application/json"}
+        if bearer:
+            headers.update(_auth())
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=base_url) as http:
+            return await http.post("/mcp", headers=headers, content=b"{}")
+
+    async with app.router.lifespan_context(app):
+        missing = await _post("http://evil.example", bearer=False)
+        rejected = await _post("http://evil.example", bearer=True)
+        allowed = await _post("http://thetabot.onrender.com", bearer=True)
+    assert missing.status_code == 401
+    assert SECRET not in missing.text
+    assert rejected.status_code == 421
+    assert SECRET not in rejected.text
+    assert "location" not in {name.lower() for name in rejected.headers}
+    assert allowed.status_code != 421
+    assert allowed.status_code != 401
+    assert SECRET not in allowed.text
+
+
+@pytest.mark.asyncio
+async def test_two_bot_keys_audit_their_own_ids(tmp_path, monkeypatch):
+    key_b = "ops-digest"
+    secret_b = "other-bot-secret-do-not-log"
+    client, _deps, audit, _scanner = _wire(tmp_path, monkeypatch, book=None)
+    monkeypatch.setenv("BOT_API_KEYS", f"{KEY_ID}:{SECRET},{key_b}:{secret_b}")
+    app = client.app
+
+    @asynccontextmanager
+    async def _open(headers):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers=headers,
+        ) as http:
+            async with streamable_http_client(
+                "http://test/mcp", http_client=http, terminate_on_close=False,
+            ) as (read, write, _session_id):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    yield session
+
+    async with app.router.lifespan_context(app):
+        async with _open(_auth(SECRET)) as session:
+            first = await session.call_tool("add_tickers", {"tickers": ["AAA"]})
+        async with _open(_auth(secret_b)) as session:
+            second = await session.call_tool("add_tickers", {"tickers": ["BBB"]})
+    assert first.isError is False
+    assert second.isError is False
+    rows = [
+        row for row in audit.recent(20)
+        if isinstance(row.get("payload"), dict) and row["payload"].get("tool") == "add_tickers"
+    ]
+    actors = {row["payload"]["actor"] for row in rows}
+    assert actors == {KEY_ID, key_b}
+    assert {row["payload"]["transport"] for row in rows} == {"mcp"}
+    blob = json.dumps(rows)
+    assert SECRET not in blob
+    assert secret_b not in blob
+    assert ACCOUNT not in blob

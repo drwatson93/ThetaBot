@@ -77,15 +77,3 @@ def test_brief_endpoint_without_store_still_returns_the_brief(tmp_path):
     assert client.get("/api/briefs").json() == {"available": False, "briefs": [], "latest": None}
     assert client.get("/api/briefs/x").status_code == 404
 
-
-def test_dashboard_ships_archive_and_layout_markers(tmp_path):
-    page = _client(tmp_path)[0].get("/dashboard").text
-    for marker in ('id="brief-list"', 'id="brief-run"', 'id="brief-meta"', "Generate new",
-                   # phone bottom tab bar icons + collapsible cards + readability pills
-                   'class="ti"', "initCollapsibles", 'data-fold="closed"', ".pill.avoid", "biasPill",
-                   # Watchlist pane leads with the daily read, not the controls
-                   "Setups today"):
-        assert marker in page, f"missing dashboard marker: {marker!r}"
-    assert page.index('id="setups"') < page.index("<h2>Scanner</h2>")
-    # the history tab is now cards, not bare h3 headings
-    assert "<h3>All positions</h3>" not in page and "<h2>All positions</h2>" in page

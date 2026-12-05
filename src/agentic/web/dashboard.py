@@ -1,25 +1,16 @@
-"""Read-only performance dashboard: JSON APIs + one self-contained HTML page.
+"""Read-only JSON for ops checks and the owner config API.
 
-  GET /                -> the dashboard page
-  GET /dashboard       -> the dashboard page
-  GET /api/stats       -> win rate, realized/unrealized P&L, per-rule rollup
-  GET /api/positions   -> contracts the broker holds right now, with P&L, percent P/L, the exit plan, and underlying last
-  GET /api/decisions   -> recent close decisions with reasons (the "why", for memory tuning)
-  GET /api/audit       -> recent audit events
-
-Everything here is read-only; mutations stay in /control/*. The page is dashboard.html,
-loaded once at import. It polls the APIs with vanilla JS so there is no build step and
-nothing to bundle.
+There is no HTML page. Viewer Basic auth can GET these routes. Writes stay on
+the owner login. Mutations that are not on this router live under /control/*.
 """
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from importlib.resources import files
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Body, Depends, HTTPException
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse
 
 from ..domain.models import utcnow
 from ..domain.order_pricing import public_close_pricing_fields, public_pricing_fields
@@ -34,7 +25,6 @@ from ..services.live_positions import (
 from ..services.stats import compute_stats, position_rows
 from .auth import require_auth, require_owner
 from .position_cards import card_pnl_percent, holding_plan, live_profit_pct
-from .calc_page import CALC_PAGE
 
 if TYPE_CHECKING:
     from .app import WebDeps
@@ -958,18 +948,6 @@ def make_dashboard_router(deps: "WebDeps") -> APIRouter:
             **public_pricing_fields(d),
         } for d in ds]}
 
-    @router.get("/", response_class=HTMLResponse)
-    async def index(role: str = Depends(require_auth)) -> str:
-        return _page_for(role, deps)
-
-    @router.get("/dashboard", response_class=HTMLResponse)
-    async def dashboard(role: str = Depends(require_auth)) -> str:
-        return _page_for(role, deps)
-
-    @router.get("/calculator", response_class=HTMLResponse)
-    async def calculator() -> str:
-        return CALC_PAGE
-
     @router.get("/api/rules")
     async def api_rules() -> dict:
         from .rules_view import describe_active_rules
@@ -980,32 +958,7 @@ def make_dashboard_router(deps: "WebDeps") -> APIRouter:
             webhook_configured=al.webhook_configured(),
         )}
 
-    @router.get("/rules", response_class=HTMLResponse)
-    async def rules_page() -> str:
-        return _RULES_PAGE
-
     return router
-
-
-def _page_for(role: str, deps: "WebDeps") -> str:
-    shown = role if role in ("owner", "viewer") else "viewer"
-    return (
-        _PAGE.replace("__TB_ROLE__", shown)
-        .replace("__HEALTH_INNER__", _health_inner(deps))
-        .replace("__ALERT_ROWS__", _alert_rows_html(deps))
-        .replace("__PAUSE_BTN__", _pause_button(deps))
-        .replace("__QUOTE_MAX_AGE__", str(int(getattr(deps.settings, "max_quote_age_seconds", 90) or 90)))
-    )
-
-
-def _esc(value: object) -> str:
-    return (
-        str("" if value is None else value)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
 
 
 def _alert_store(deps: "WebDeps"):
@@ -1031,126 +984,3 @@ def _alert_rows(deps: "WebDeps") -> list[dict]:
             "created_at": row.get("created_at"),
         })
     return out
-
-
-def _status_chips(row: dict) -> str:
-    status = str(row.get("status") or "new")
-    klass = {"taken": "good", "stale": "warn", "expired": "warn"}.get(status, "")
-    parts = [
-        f'<span class="chip {klass}" data-status="{_esc(status)}">{_esc(status)}</span>'
-    ]
-    if row.get("late"):
-        parts.append('<span class="chip warn" data-flag="late">late</span>')
-    if row.get("partial"):
-        parts.append('<span class="chip warn" data-flag="partial">partial</span>')
-    return " ".join(parts)
-
-
-def _alert_rows_html(deps: "WebDeps") -> str:
-    rows = _alert_rows(deps)
-    if not rows:
-        return '<tr><td colspan="6" class="muted">No alerts yet.</td></tr>'
-    html = []
-    for row in rows:
-        html.append(
-            "<tr>"
-            f"<td>{_esc(row['underlying'])}</td>"
-            f"<td>{_esc(row['kind'])}</td>"
-            f"<td class=\"num\">{_esc(row['strike'])}</td>"
-            f"<td>{_esc(row['expiration'])}</td>"
-            f"<td class=\"num\">{_esc(row['contracts'])}</td>"
-            f"<td>{_status_chips(row)}</td>"
-            "</tr>"
-        )
-    return "".join(html)
-
-
-def _health_inner(deps: "WebDeps") -> str:
-    from .health import build_health
-    body = build_health(deps)
-    scanner = body.get("scanner") or {}
-    up = bool(scanner.get("up"))
-    age = body.get("feed_age_seconds")
-    locked = bool(body.get("orders_hard_disabled"))
-    paused = bool(body.get("paused"))
-    scan_klass = "" if up else "bad"
-    scan_chip = "good" if up else "warn"
-    scan_label = "Scanner up" if up else "Scanner down"
-    if age is None:
-        feed_label, feed_chip, feed_attr = "Feed unknown", "warn", ""
-    else:
-        feed_label = f"Feed {int(round(float(age)))}s"
-        limit = int(getattr(deps.settings, "max_quote_age_seconds", 90) or 90)
-        feed_chip = "warn" if float(age) > limit else "good"
-        feed_attr = _esc(age)
-    lock_label = "Orders locked" if locked else "Orders not locked"
-    lock_chip = "good" if locked else "warn"
-    pause_label = "Paused" if paused else "Running"
-    pause_chip = "warn" if paused else ""
-    return (
-        f'<span class="conn {scan_klass}"><span class="dot"></span> {_esc(scan_label)}</span>'
-        '<div class="chips">'
-        f'<span class="chip {scan_chip}" id="hb-scanner" data-scanner="{"up" if up else "down"}">{_esc(scan_label)}</span>'
-        f'<span class="chip {feed_chip}" id="hb-feed" data-feed-age="{feed_attr}">{_esc(feed_label)}</span>'
-        f'<span class="chip {lock_chip}" id="hb-lock" data-lock="{"on" if locked else "off"}">{_esc(lock_label)}</span>'
-        f'<span class="chip {pause_chip}" id="hb-pause" data-paused="{"1" if paused else "0"}">{_esc(pause_label)}</span>'
-        "</div>"
-    )
-
-
-def _pause_button(deps: "WebDeps") -> str:
-    paused = bool(deps.killswitch.is_paused())
-    label = "Resume" if paused else "Pause"
-    flag = "1" if paused else "0"
-    return (
-        f'<button class="go" type="button" id="pause-btn" data-paused="{flag}">'
-        f"{_esc(label)}</button>"
-    )
-
-
-# --- self-contained page (vanilla JS, no dependencies) -----------------------------------
-# dashboard.html is the former inline string, loaded once at import.
-_PAGE = files("agentic.web").joinpath("dashboard.html").read_text(encoding="utf-8")
-
-
-_RULES_PAGE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Rules — ThetaBot</title>
-<style>
-  :root{--bg:#0f1419;--card:#1a222b;--ink:#e8eef4;--muted:#8b9aab;--line:#2a3542;--pos:#3dd68c}
-  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
-  .wrap{max-width:820px;margin:0 auto;padding:24px 18px 48px}
-  h1{font-size:22px;margin:0 0 6px} .sub{color:var(--muted);margin:0 0 22px}
-  a{color:#8ec8ff} .group{margin:22px 0 0;font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
-  .row{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:8px 0}
-  .name{font-weight:600} .val{color:var(--pos);margin-top:2px} .detail{color:var(--muted);font-size:13.5px;margin-top:4px}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <p><a href="/dashboard">&larr; Dashboard</a></p>
-  <h1>Active trading rules</h1>
-  <p class="sub">Generated from the same config the engine is running. This page is read-only.</p>
-  <div id="list">Loading…</div>
-</div>
-<script>
-function esc(s){ return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c])); }
-(async () => {
-  const r = await fetch("/api/rules", {credentials:"same-origin"});
-  const d = await r.json();
-  const list = document.getElementById("list");
-  let html = "", group = "";
-  for (const row of (d.rules || [])) {
-    if (row.group !== group) { group = row.group; html += `<div class="group">${esc(group)}</div>`; }
-    html += `<div class="row"><div class="name">${esc(row.name)}</div><div class="val">${esc(row.value)}</div>`
-         + (row.detail ? `<div class="detail">${esc(row.detail)}</div>` : "") + `</div>`;
-  }
-  list.innerHTML = html || "<p>No rules loaded.</p>";
-})();
-</script>
-</body>
-</html>
-"""

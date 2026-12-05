@@ -57,17 +57,10 @@ def test_viewer_login_disabled_when_unset(tmp_path, monkeypatch):
     assert client.get("/api/stats", auth=(OWNER_USER, OWNER_PASS)).status_code == 200
 
 
-def test_viewer_reads_and_owner_page_roles(tmp_path, viewer_env, monkeypatch):
+def test_viewer_reads_json_and_html_is_gone(tmp_path, viewer_env, monkeypatch):
     client, _ = _app(tmp_path, monkeypatch)
-    owner_page = client.get("/", auth=(OWNER_USER, OWNER_PASS))
-    assert owner_page.status_code == 200
-    assert 'const ROLE = "owner";' in owner_page.text
-    assert "view-badge" in owner_page.text
-
-    viewer_page = client.get("/", auth=(VIEWER_USER, VIEWER_PASS))
-    assert viewer_page.status_code == 200
-    assert 'const ROLE = "viewer";' in viewer_page.text
-    assert "view-only login" in viewer_page.text
+    assert client.get("/", auth=(OWNER_USER, OWNER_PASS)).status_code == 404
+    assert client.get("/", auth=(VIEWER_USER, VIEWER_PASS)).status_code == 404
 
     cfg = client.get("/api/config", auth=(VIEWER_USER, VIEWER_PASS))
     assert cfg.status_code == 200
