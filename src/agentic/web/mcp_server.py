@@ -11,10 +11,12 @@ REST, with the HTTP status as ``code`` and ``retry_after`` when the scan gap say
 """
 from __future__ import annotations
 
+import contextvars
 import inspect
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -469,29 +471,87 @@ def _csv_setting(name: str, default: tuple[str, ...]) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def _host_without_port(value: str) -> str:
-    text = value.strip()
-    if text.startswith("["):
-        end = text.find("]")
-        if end != -1:
-            return text[: end + 1]
-    if text.count(":") == 1:
-        return text.split(":", 1)[0]
-    return text
+# A DNS label is [a-z0-9-], not empty, and not leading or trailing hyphen.
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SUFFIX_FORBIDDEN = frozenset("@?#/*")
+
+# The library matches Host and Origin by exact string. A suffix hit is admitted
+# for this request only, via a context var the allow-list consults. The shared
+# lists are never appended to.
+_ADMITTED_HOST: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mcp_admitted_host", default=None,
+)
+_ADMITTED_ORIGIN: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mcp_admitted_origin", default=None,
+)
+
+
+class _AdmitList(list[str]):
+    """Base allow-list plus the one host or origin admitted on this request."""
+
+    def __init__(self, base: list[str], admitted: contextvars.ContextVar[str | None]) -> None:
+        super().__init__(base)
+        self._admitted = admitted
+
+    def __contains__(self, item: object) -> bool:
+        if super().__contains__(item):
+            return True
+        current = self._admitted.get()
+        return current is not None and item == current
+
+
+def _dns_hostname(host: str) -> bool:
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith("."):
+        return False
+    labels = host.split(".")
+    return all(
+        bool(_DNS_LABEL.fullmatch(label)) and len(label) <= 63 for label in labels
+    )
+
+
+def _split_host_port(value: str) -> tuple[str, str | None] | None:
+    """``name`` or ``name:port``. More than one colon is not a DNS host."""
+    if value.count(":") > 1:
+        return None
+    if ":" not in value:
+        return value, None
+    host, port = value.split(":", 1)
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        return None
+    return host, port
 
 
 def _suffix_match(value: str, pattern: str) -> bool:
-    """``*.example.com`` matches ``a.example.com``, not the apex or a lookalike."""
+    """``*.example.com`` matches ``a.example.com``, not the apex or a lookalike.
+
+    The host must be DNS labels (``[a-z0-9-]``, optional ``:port``). ``@``,
+    ``?``, ``#``, ``/``, ``*``, and whitespace never match.
+    """
     if not pattern.startswith("*."):
         return False
-    suffix = pattern[1:]
-    host = _host_without_port(value).lower()
-    return len(host) > len(suffix) and host.endswith(suffix)
+    if any(ch.isspace() for ch in value) or any(ch in _SUFFIX_FORBIDDEN for ch in value):
+        return False
+    parsed = _split_host_port(value.lower())
+    if parsed is None:
+        return False
+    host, _port = parsed
+    if not _dns_hostname(host):
+        return False
+    suffix = pattern[2:].lower()
+    if not _dns_hostname(suffix):
+        return False
+    host_labels = host.split(".")
+    suffix_labels = suffix.split(".")
+    if len(host_labels) <= len(suffix_labels):
+        return False
+    return host_labels[-len(suffix_labels):] == suffix_labels
 
 
 def _pattern_match(value: str, pattern: str) -> bool:
-    got = value.strip().lower()
-    wanted = pattern.strip().lower()
+    if any(ch.isspace() for ch in value) or any(ch.isspace() for ch in pattern):
+        return False
+    got = value.lower()
+    wanted = pattern.lower()
     if not got or not wanted:
         return False
     if "://" in wanted and "*." in wanted:
@@ -506,11 +566,17 @@ def _pattern_match(value: str, pattern: str) -> bool:
     return got == wanted
 
 
-def _admit_header(header: str | None, allowed: list[str]) -> None:
-    if not header or header in allowed:
-        return
+def _admitted_concrete(header: str | None, allowed: list[str]) -> str | None:
+    """The header to admit for this request, or None when it is not a pattern hit.
+
+    Exact entries are already on the list. Membership uses ``list.__contains__``
+    so a previous request's context var cannot count as shared state.
+    """
+    if not header or list.__contains__(allowed, header):
+        return None
     if any(_pattern_match(header, pattern) for pattern in allowed):
-        allowed.append(header)
+        return header
+    return None
 
 
 def mcp_security_settings() -> TransportSecuritySettings:
@@ -518,20 +584,32 @@ def mcp_security_settings() -> TransportSecuritySettings:
 
     ``MCP_ALLOWED_HOSTS`` and ``MCP_ALLOWED_ORIGINS`` are comma-separated. An empty
     or unset value keeps the defaults (localhost, testserver, ``*.onrender.com``).
+    Suffix matches are admitted per request and are not stored on these lists.
     """
-    return TransportSecuritySettings(
+    settings = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=_csv_setting("MCP_ALLOWED_HOSTS", _DEFAULT_MCP_HOSTS),
         allowed_origins=_csv_setting("MCP_ALLOWED_ORIGINS", _DEFAULT_MCP_ORIGINS),
     )
+    settings.allowed_hosts = _AdmitList(list(settings.allowed_hosts), _ADMITTED_HOST)
+    settings.allowed_origins = _AdmitList(list(settings.allowed_origins), _ADMITTED_ORIGIN)
+    return settings
 
 
 def admit_transport_headers(scope: Scope, settings: TransportSecuritySettings) -> None:
-    """Let a suffix-pattern host or origin through the library's exact-match check."""
+    """Let a suffix-pattern host or origin through the library's exact-match check.
+
+    The concrete header is stored on a context var for this request. The shared
+    allow-lists are not modified.
+    """
+    host = _header(scope, "host")
+    origin = _header(scope, "origin")
     if not settings.enable_dns_rebinding_protection:
+        _ADMITTED_HOST.set(None)
+        _ADMITTED_ORIGIN.set(None)
         return
-    _admit_header(_header(scope, "host"), settings.allowed_hosts)
-    _admit_header(_header(scope, "origin"), settings.allowed_origins)
+    _ADMITTED_HOST.set(_admitted_concrete(host, settings.allowed_hosts))
+    _ADMITTED_ORIGIN.set(_admitted_concrete(origin, settings.allowed_origins))
 
 
 async def bearer_unauthorized(send: Send) -> None:

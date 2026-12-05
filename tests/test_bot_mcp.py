@@ -16,7 +16,8 @@ from mcp.client.streamable_http import streamable_http_client
 from agentic.brokers.robinhood_mcp import READ_ONLY_MCP_TOOLS
 from agentic.domain.enums import AuditEventType
 from agentic.web.mcp_server import (
-    BOT_MCP_TOOL_NAMES, BOT_MCP_TOOLS, _pattern_match, mcp_security_settings, shape_mcp_payload,
+    BOT_MCP_TOOL_NAMES, BOT_MCP_TOOLS, _pattern_match, _suffix_match,
+    admit_transport_headers, mcp_security_settings, shape_mcp_payload,
 )
 from tests.conftest import TEST_CONTROL_TOKEN
 from tests.test_bot_scan import (
@@ -345,9 +346,11 @@ async def test_tool_responses_omit_account_balance_and_webhook(tmp_path, monkeyp
     status = _payload(results[4])
     assert status["last_error"] is None
     assert status["orders_hard_disabled"] is True
+    assert status["orders_possible"] is False
     health = _payload(results[8])
     assert health["status"] == "ok"
     assert health["orders_hard_disabled"] is True
+    assert health["orders_possible"] is False
     for item in results:
         _assert_clean(item)
     assert "88421.55" not in json.dumps(_payload(results[4]))
@@ -470,6 +473,70 @@ def test_dns_rebinding_defaults_and_env_override(monkeypatch):
     replaced = mcp_security_settings()
     assert replaced.allowed_hosts == ["only.example"]
     assert replaced.allowed_origins == ["https://only.example"]
+
+
+@pytest.mark.parametrize("host", [
+    "user@bot.onrender.com",
+    "bot.onrender.com?x=1",
+    "bot.onrender.com#frag",
+    "bot.onrender.com/path",
+    "bot*.onrender.com",
+    "*.onrender.com",
+    "bot.onrender.com ",
+    " bot.onrender.com",
+    "bot .onrender.com",
+    "bot.onrender.com\t",
+    "notonrender.com",
+    "onrender.com",
+    "evil.onrender.com.attacker.test",
+    "bot_name.onrender.com",
+    "-bot.onrender.com",
+    "bot.onrender.com:abc",
+    "bot.onrender.com:",
+    "bot.onrender.com:0",
+    "bot.onrender.com:65536",
+])
+def test_suffix_match_rejects_non_dns_hosts(host):
+    assert _suffix_match(host, "*.onrender.com") is False
+    assert _pattern_match(host, "*.onrender.com") is False
+    assert _pattern_match(f"https://{host}", "https://*.onrender.com") is False
+
+
+def test_suffix_match_accepts_dns_labels_and_optional_port():
+    assert _suffix_match("bot.onrender.com", "*.onrender.com") is True
+    assert _suffix_match("my-bot.onrender.com", "*.onrender.com") is True
+    assert _suffix_match("a.b.onrender.com", "*.onrender.com") is True
+    assert _suffix_match("bot.onrender.com:443", "*.onrender.com") is True
+    assert _pattern_match("https://bot.onrender.com", "https://*.onrender.com") is True
+    assert _pattern_match("https://bot.onrender.com:443", "https://*.onrender.com") is True
+    assert _suffix_match("onrender.com", "*.onrender.com") is False
+
+
+def test_suffix_hosts_do_not_grow_shared_allowlists():
+    settings = mcp_security_settings()
+    hosts = list(settings.allowed_hosts)
+    origins = list(settings.allowed_origins)
+    for i in range(40):
+        host = f"h{i}.onrender.com"
+        origin = f"https://h{i}.onrender.com"
+        admit_transport_headers(
+            {"headers": [(b"host", host.encode()), (b"origin", origin.encode())]},
+            settings,
+        )
+        assert host in settings.allowed_hosts
+        assert origin in settings.allowed_origins
+        assert list(settings.allowed_hosts) == hosts
+        assert list(settings.allowed_origins) == origins
+    assert "h0.onrender.com" not in settings.allowed_hosts
+    assert "h39.onrender.com" in settings.allowed_hosts
+    admit_transport_headers(
+        {"headers": [(b"host", b"evil.example"), (b"origin", b"https://evil.example")]},
+        settings,
+    )
+    assert "evil.example" not in settings.allowed_hosts
+    assert "https://evil.example" not in settings.allowed_origins
+    assert list(settings.allowed_hosts) == hosts
+    assert list(settings.allowed_origins) == origins
 
 
 @pytest.mark.asyncio

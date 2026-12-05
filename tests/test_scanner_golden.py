@@ -23,9 +23,9 @@ from pathlib import Path
 import pytest
 
 from agentic.brokers.robinhood_mcp import (
-    ORDERS_HARD_DISABLED,
     RobinhoodWriteBlocked,
     assert_mcp_tool_allowed,
+    orders_possible,
 )
 from agentic.config import Settings
 from agentic.domain.enums import Direction, OptionType, PositionStatus, Strategy
@@ -329,20 +329,15 @@ def _is_guard_call(node: ast.AST) -> bool:
     return isinstance(func, ast.Attribute) and func.attr == "assert_mcp_tool_allowed"
 
 
-def test_orders_hard_disabled_stays_true():
-    """The module stores the lock once, as True, and _read still asks the guard.
+def test_orders_lock_is_allowlist_only():
+    """The module does not store a boolean lock, and _read still asks both guards.
 
-    A later `if` or function that assigns False, a guard that only names one write
-    tool, or a _read that no longer calls the guard all fail this test.
+    An assignment of the old flag name, a guard that only names one write tool,
+    or a _read that no longer calls the guard all fail this test.
     ``_call_tool`` may only forward to ``_read``.
     """
     tree = ast.parse(_LOCK_SOURCE.read_text(encoding="utf-8"))
-    stores = _orders_lock_stores(tree)
-    assert len(stores) == 1
-    store = stores[0]
-    assert store in tree.body  # module level, not inside a function or conditional
-    value = store.value
-    assert isinstance(value, ast.Constant) and value.value is True
+    assert _orders_lock_stores(tree) == []
 
     methods = [
         item
@@ -383,7 +378,7 @@ def test_orders_hard_disabled_stays_true():
     ]
     assert forwarded and not session_calls
 
-    assert ORDERS_HARD_DISABLED is True
+    assert orders_possible() is False
     for name in _BLOCKED_TOOLS:
         with pytest.raises(RobinhoodWriteBlocked):
             assert_mcp_tool_allowed(name)

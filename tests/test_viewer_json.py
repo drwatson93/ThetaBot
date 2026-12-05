@@ -65,6 +65,7 @@ def test_health_stays_public_with_the_ops_fields(tmp_path, monkeypatch):
     assert response.status_code == 200
     body = response.json()
     assert body["orders_hard_disabled"] is True
+    assert body["orders_possible"] is False
     assert body["real_orders"] == "HARD DISABLED in code"
     assert body["paused"] is False
     assert body["robinhood_connected"] is False

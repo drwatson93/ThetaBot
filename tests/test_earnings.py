@@ -155,13 +155,16 @@ def test_build_skips_unconnected_broker():
 async def test_legacy_provider_rejects_write_before_session(monkeypatch):
     """A write name is refused before the legacy client opens a session.
 
-    ``assert_mcp_tool_allowed`` returns immediately when the lock is patched off.
-    The earnings path uses the exact-name check, which has no flag branch.
+    Setting the old flag name on the module, or the old env vars, does not
+    open an accept path. The earnings call still has to pass the allowlist.
     """
     import agentic.brokers.robinhood_mcp as rh
 
-    monkeypatch.setattr(rh, "ORDERS_HARD_DISABLED", False)
-    assert_mcp_tool_allowed("place_option_order")
+    monkeypatch.setattr(rh, "ORDERS_HARD_DISABLED", False, raising=False)
+    monkeypatch.setenv("ORDERS_HARD_DISABLED", "false")
+    monkeypatch.setenv("REAL_ORDERS", "true")
+    with pytest.raises(RobinhoodWriteBlocked):
+        assert_mcp_tool_allowed("place_option_order")
     opened = {"n": 0}
 
     @asynccontextmanager

@@ -7,8 +7,6 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from agentic.brokers import robinhood_mcp
-from agentic.brokers.robinhood_mcp import ORDERS_HARD_DISABLED
 from agentic.config import Settings
 from agentic.domain.models import utcnow
 from agentic.marketdata.quote import OptionContractQuote
@@ -158,7 +156,7 @@ class _NoOrders:
         raise AssertionError("scan tried to execute an order")
 
 
-def test_health_reports_lock_scanner_and_feed_without_mode_or_balances(tmp_path, monkeypatch):
+def test_health_reports_lock_scanner_and_feed_without_mode_or_balances(tmp_path):
     scanner = type("S", (), {})()
     scanner.alerts = None
     scanner.last_quotes = {"AAA": _quote("AAA", age_s=4)}
@@ -177,13 +175,9 @@ def test_health_reports_lock_scanner_and_feed_without_mode_or_balances(tmp_path,
     assert response.status_code == 200
     body = response.json()
     assert body["orders_hard_disabled"] is True
-    assert body["orders_hard_disabled"] is ORDERS_HARD_DISABLED
+    assert body["orders_possible"] is False
     assert body["real_orders"] == "HARD DISABLED in code"
-    monkeypatch.setattr("agentic.web.health.ORDERS_HARD_DISABLED", False)
-    followed = TestClient(create_app(deps)).get("/health").json()
-    assert followed["orders_hard_disabled"] is False
-    assert "real_orders" not in followed and "real_orders_lock" not in followed
-    assert robinhood_mcp.ORDERS_HARD_DISABLED is True
+    assert body["real_orders_lock"] == "Real orders: HARD DISABLED in code"
     assert body["scanner"]["up"] is True
     assert body["scanner"]["last_status"] == "skipped"
     assert body["feed_age_seconds"] >= 4

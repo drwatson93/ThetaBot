@@ -8,7 +8,7 @@ It screens cash-secured puts on stocks you'd be happy to own and covered calls o
 
 > ## ⚠️ Read this before anything else
 >
-> - **This build scans and sends alerts. It does not place orders.** `ORDERS_HARD_DISABLED` stays on. An old config that still says `mode: live` is ignored. A human who trades an alert can still be assigned.
+> - **This build scans and sends alerts. It does not place orders.** The Robinhood client can send only an exact name from its read-only allowlist, and the adapter has no order method. No env var or config key can turn that off. `/health` reports `orders_possible: false` and still reports `orders_hard_disabled: true`. An old config that still says `mode: live` is ignored. A human who trades an alert can still be assigned.
 > - **Selling puts means you can be assigned** — i.e. *forced to buy 100 shares per contract* at the strike. Only ever put names on your watchlist that you are genuinely willing to own, in sizes you can afford.
 > - **Options carry real, sometimes total, loss risk**, including sharp overnight/gap losses. A wheel is *not* a guaranteed-income machine.
 > - **This is not financial advice**, not a solicitation, and comes with **no warranty of any kind**. You run it entirely at your own risk.
@@ -41,7 +41,7 @@ It screens cash-secured puts on stocks you'd be happy to own and covered calls o
 
 ## What it does
 
-Reads Robinhood (quotes, chains, positions, buying power) and scans for cash-secured puts and covered calls. Each new pick is posted to `TRADE_ALERT_URL` when alerts mode is `instant`. Each open alert is marked taken, stale, or expired; a held short gets one exit webhook at 50% of the credit by the halfway point, or at 80% at any time; expiry P&L lands on the scorecard. It never places an order. `ORDERS_HARD_DISABLED` stays on.
+Reads Robinhood (quotes, chains, positions, buying power) and scans for cash-secured puts and covered calls. Each new pick is posted to `TRADE_ALERT_URL` when alerts mode is `instant`. Each open alert is marked taken, stale, or expired; a held short gets one exit webhook at 50% of the credit by the halfway point, or at 80% at any time; expiry P&L lands on the scorecard. It never places an order. That is structural: only the read-only allowlist can be sent, and `/health` reports `orders_possible: false`.
 
 A person who acts on an alert can still be assigned. Use 7–14 day expirations and only names they will own.
 
@@ -125,8 +125,8 @@ Real Robinhood quotes, no orders:
 1. On your **desktop**, run the one-time login (see Step 1) and copy the one-line `RH_OAUTH_JSON` it prints.
 2. Copy `config.render.example.yaml` into a Render **Secret File** named `config.yaml`. Fill `entry.watchlist` with names you are willing to own. `mode` and `i_understand_live_trading` are ignored if an old file still has them.
 3. In Render: **New → Blueprint**, point it at [drwatson93/ThetaBot](https://github.com/drwatson93/ThetaBot), apply `render.yaml`. Paste `RH_OAUTH_JSON` when prompted. Copy `DASHBOARD_PASSWORD` from the Environment tab after create. Optionally set `PAUSE_TOKEN` (Environment → add, a long random string *different* from `CONTROL_TOKEN`) so a monitoring bot can pause via `POST /control/pause-only` without receiving `CONTROL_TOKEN`.
-4. Open `https://<service>.onrender.com/health`. You want `"orders_hard_disabled":true`, a `scanner` object, and `feed_age_seconds`, plus `"robinhood_connected":true` and `"practice":true`. A closed market or an old quote stays HTTP 200. If `robinhood_connected` is false, the scanner has no real chains — re-check the token.
-5. Confirm `/health` still reports `orders_hard_disabled: true`.
+4. Open `https://<service>.onrender.com/health`. You want `"orders_hard_disabled":true`, `"orders_possible":false`, a `scanner` object, and `feed_age_seconds`, plus `"robinhood_connected":true` and `"practice":true`. `real_orders` stays `"HARD DISABLED in code"`. A closed market or an old quote stays HTTP 200. If `robinhood_connected` is false, the scanner has no real chains — re-check the token.
+5. Confirm `/health` still reports `orders_hard_disabled: true` and `orders_possible: false`.
 
 The Blueprint uses one Starter web service, Virginia, a 1 GB disk at `/app/data` (required: the OAuth refresh token is rewritten on every use), and auto-deploy **off**. Free Render instances will not work (no disk, they sleep after 15 minutes).
 
@@ -238,7 +238,7 @@ On the VPS:
 ## Step 4 — First run
 
 1. **Open an SSH tunnel** (port 8000 is bound to localhost only): `ssh -L 8000:localhost:8000 user@YOUR_VPS`.
-2. **Confirm health:** `curl -s http://localhost:8000/health` returns `ok`, `orders_hard_disabled: true`, a `scanner` object, `real_orders`, `paused`, `robinhood_connected`, and `feed_age_seconds`. No login. Ops checks use the view-only login on `GET /api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`.
+2. **Confirm health:** `curl -s http://localhost:8000/health` returns `ok`, `orders_hard_disabled: true`, `orders_possible: false`, a `scanner` object, `real_orders` (`"HARD DISABLED in code"`), `paused`, `robinhood_connected`, and `feed_age_seconds`. No login. Ops checks use the view-only login on `GET /api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`.
 3. **Let it scan.** It records CSP and covered-call alerts. It does not place orders. Read the decision log — make sure its choices make sense to *you*.
 4. **Add HTTPS.** Exposing a password over plain `http://` is risky. The simplest option is to put **Caddy** in front for automatic HTTPS with a domain you point at the VPS — see the wiki/`docs/`. At minimum, restrict port 8000 with a firewall to your own IP.
 5. **Old keys are ignored.** `mode` and `i_understand_live_trading` in an old `config.yaml` are ignored.
@@ -269,7 +269,7 @@ The API is never reachable from the public internet — the most private option,
 ### 3. Cloudflare Tunnel — best for always-on access (HTTPS, no open ports) ✅ packaged
 A persistent, encrypted URL you can hit from anywhere (including your phone), with **no inbound ports open on your VPS**. It's built in — just enable it:
 1. At **dash.cloudflare.com → Zero Trust → Networks → Tunnels → Create a tunnel** (free).
-2. Add a **public hostname** (a subdomain on a domain you've added to Cloudflare) and route it to the service **`http://agentic:8000`**.
+2. Add a **public hostname** (a subdomain on a domain you've added to Cloudflare) and route it to the service **`http://agentic:8000`**. A custom hostname is not on the default `/mcp` allow list. Set `MCP_ALLOWED_HOSTS` to that hostname and `MCP_ALLOWED_ORIGINS` to its `https://` origin, or `/mcp` returns 421. `*.onrender.com` is already allowed.
 3. Put the tunnel **token** in `.env`:  `CLOUDFLARE_TUNNEL_TOKEN=...`
 4. Start with the tunnel profile:
    ```bash
@@ -347,7 +347,7 @@ Saving posts the full rules list plus `rules_base`, the signature of the rules t
 
 A successful save that actually changes a value is applied in place, written to the data-disk overlay (it overrides `config.yaml`), and recorded as a `CONFIG_EDIT` audit row. Changed fields are stored as `rules.<name>.<field>: {old, new}` — for example `rules.stop-loss.params.loss_mult` from `2.0` to `null`. A save whose leaf diff is empty writes no `CONFIG_EDIT` row, so a no-op does not ping Watchman. Every real change still does.
 
-The monitor reloads these rules on its next poll. A disabled profit-target or stop-loss rule is not evaluated. Turning **tv-signal** off is read on the next cycle. An alert that arrives while it is off is stored expired, and any still-new alerts are expired every cycle, including outside the scan window. The processor checks the rule again before each alert in a batch, so turning it back on does not replay them. A later alert is recorded only. This does not place an order. `ORDERS_HARD_DISABLED` stays on.
+The monitor reloads these rules on its next poll. A disabled profit-target or stop-loss rule is not evaluated. Turning **tv-signal** off is read on the next cycle. An alert that arrives while it is off is stored expired, and any still-new alerts are expired every cycle, including outside the scan window. The processor checks the rule again before each alert in a batch, so turning it back on does not replay them. A later alert is recorded only. This does not place an order. The client has no order method, and a name that is not on the read-only allowlist is refused before a session opens.
 
 Tune the yield floor and delta band to your own risk tolerance. Higher `min_annualized_yield` = fewer, richer, higher-IV trades; lower = more, thinner ones. The defaults above are the ones that survived a real-option-print backtest under both fair and worst-case fills; **[docs/backtests.md](docs/backtests.md)** lists every lever tested, what held up, and what did not.
 
@@ -401,14 +401,14 @@ If no fresh alert has arrived for a symbol, these gates simply **don't apply** (
 
 ## Operating the bot
 
-- **Ops JSON** (no HTML page). `/health` is public and reports `orders_hard_disabled`, `real_orders`, `paused`, `robinhood_connected`, `scanner`, and `feed_age_seconds`. The view-only Basic login reads `GET /api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`. The same login cannot POST. Other JSON reads stay available to that login too, including setups (`/api/setups`, `/api/setups/accuracy`, `/api/risk-profile`), the weekly brief (`/api/brief`, `/api/briefs`, `/api/briefs/{id}`), and stats (`/api/stats`). The owner login edits config with `POST /api/config` (multi-CSP cap, entry gates, the market-regime block, setup gates, the delta band, and per-ticker overrides). Safety-critical keys stay locked. Setup gates are **off by default** and only ever tighten.
+- **Ops JSON** (no HTML page). `/health` is public and reports `orders_hard_disabled` (true), `orders_possible` (false), `real_orders` (`"HARD DISABLED in code"`), `paused`, `robinhood_connected`, `scanner`, and `feed_age_seconds`. Those order fields come from the allowlist and the adapter shape, not from a flag. The view-only Basic login reads `GET /api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`, and `/api/decisions`. The same login cannot POST. Other JSON reads stay available to that login too, including setups (`/api/setups`, `/api/setups/accuracy`, `/api/risk-profile`), the weekly brief (`/api/brief`, `/api/briefs`, `/api/briefs/{id}`), and stats (`/api/stats`). The owner login edits config with `POST /api/config` (multi-CSP cap, entry gates, the market-regime block, setup gates, the delta band, and per-ticker overrides). Safety-critical keys stay locked. Setup gates are **off by default** and only ever tighten.
 - **Buying power:** CSP size uses the broker's buying-power figure.
 - **Ready to add** (`entry.watchlist_tiers`, optional): list quality names with the collateral one contract needs. `GET /api/tiers` reports which names the account can hold under the per-name cap. The bot never adds names on its own.
 - **Assignment clock** (`cc_below_basis_after_days`, opt-in, per ticker): by default calls are never sold below cost basis, which on volatile names can park capital for months. With a clock set, shares still under water that many days after assignment may be written against below basis inside a 5-10% OTM band, so the capital turns over. `GET /api/holdings` reports each name's shares and clock.
 - **Open interest:** `GET /api/option-oi?symbol=AAA` returns the full call+put chain with OI, volume, IV and greeks (Robinhood-sourced; Alpaca's snapshots carry no OI).
 - **Pause / resume:** pause mutes new alert webhooks. Resume needs the owner login or `CONTROL_TOKEN`. A monitoring bot can pause (only) with `POST /control/pause-only?token=$PAUSE_TOKEN&reason=...` — that token cannot resume. A bot key can pause with `POST /api/bot/pause_scanner` and can resume only a pause that a bot key made (`POST /api/bot/resume_scanner`). An owner or safety pause returns 409. The view-only login cannot pause or resume.
 - **Bot API** (`/api/bot`, optional): set `BOT_API_KEYS` to comma-separated `key-id:secret` pairs. A comma separates pairs; a secret must not contain a comma, or the whole value is ignored and every bot call is rejected. Call with `Authorization: Bearer <secret>` (not `?token=`). A configured key can read and edit the watchlist, criteria, sizing, macro flags, and exit-rule numbers. It can also `POST /api/bot/run_scan` (one scan at a time; another request within 300 seconds is 429; `force: true` still only reads and still holds webhooks while paused), `GET /api/bot/scan_status`, `GET /api/bot/hits`, `GET /api/bot/hits/{id}`, `POST /api/bot/test_webhook`, and `GET /api/bot/health`. `GET /health` stays open for the process check. The overlay file stays the source of truth. Audit rows store the key id, never the secret, and never the webhook URL. An empty `BOT_API_KEYS` rejects every bot call. The key is not the owner or viewer login, and it cannot place, cancel, or read orders. Viewer Basic still reads the ops JSON and is refused (403) on writes.
-- **Bot MCP** (`/mcp`): the same key, on the same process, so pause, the overlay, and the scan gap are shared with `/api/bot`. Point an MCP client at `http://HOST/mcp` and send `Authorization: Bearer <secret>`. Do not put the secret in the query string. `CONTROL_TOKEN` is not accepted on `/mcp` (on `/api/bot` it is still the `legacy-control` actor when `BOT_API_KEYS` is set). An empty `BOT_API_KEYS` rejects every MCP call with 401. The tools are the bot catalog: watchlist, criteria, rules, audit, pause, resume, one scan, hits, a webhook test, and health. ThetaBot only alerts and cannot trade. A bot can resume only a pause that a bot key made. Another scan within 300 seconds — from REST or MCP — is rate limited.
+- **Bot MCP** (`/mcp`): the same key, on the same process, so pause, the overlay, and the scan gap are shared with `/api/bot`. Point an MCP client at `http://HOST/mcp` and send `Authorization: Bearer <secret>`. Do not put the secret in the query string. `CONTROL_TOKEN` is not accepted on `/mcp` (on `/api/bot` it is still the `legacy-control` actor when `BOT_API_KEYS` is set). An empty `BOT_API_KEYS` rejects every MCP call with 401. The tools are the bot catalog: watchlist, criteria, rules, audit, pause, resume, one scan, hits, a webhook test, and health. ThetaBot only alerts and cannot trade. A bot can resume only a pause that a bot key made. Another scan within 300 seconds — from REST or MCP — is rate limited. A hostname other than localhost or `*.onrender.com` needs `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` set to that host and its origin, or `/mcp` returns 421.
 - **Logs:** `docker compose logs -f` on the VPS.
 - **Updating:** `git pull && docker compose up -d --build`.
 - **Backups:** your whole state is `data/` (the SQLite DB + `rh_oauth.json`). Back that folder up.
@@ -420,7 +420,7 @@ The bot is built to *survive*, not to gamble:
 - **Only names you list** can show up on an alert.
 - **Position + concentration caps** so no single trade dominates.
 - **Entry gates** — skips earnings, broken downtrends, illiquid contracts, and (opt-in) thin cushion or thin variance-risk-premium (the expected-move and IV/realized gates). An opt-in **confirmed-downtrend skip** pauses new puts market-wide once SPY has spent five straight sessions under its 200-day.
-- **No order path.** `ORDERS_HARD_DISABLED` stays on.
+- **No order path.** The Robinhood adapter exposes no place, cancel, exercise, or submit method. A tool call is sent only when the name is an exact member of the read-only allowlist. `ORDERS_HARD_DISABLED` and `REAL_ORDERS` are not settings; setting them does not enable a write. `/health` reports `orders_possible: false`, `orders_hard_disabled: true`, and `real_orders: "HARD DISABLED in code"`.
 - **Pause** — mutes alert webhooks. It does not close positions, because this build never opened them.
 - **No hidden leverage** — cash-secured puts are fully collateralized.
 
