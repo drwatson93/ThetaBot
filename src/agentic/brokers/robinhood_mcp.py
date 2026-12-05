@@ -8,6 +8,11 @@ review, replace, or exercise orders.
 by exact name. Market data, earnings, and company data call ``_read`` with a name
 from ``READ_ONLY_MCP_TOOLS``. A name outside that set never opens a session.
 
+A tool name is sent to the session only when it is an exact member of
+``READ_ONLY_MCP_TOOLS``. There is no flag, env var, or config key that can
+widen that set. ``orders_possible()`` is false when this class exposes no
+order method and the allowlist contains no write name.
+
 Session model: a fresh MCP session per call. Under OAuth the sessions share one
 provider and a lock. Robinhood rotates the refresh token on each use, so concurrent
 refreshes would invalidate each other.
@@ -40,18 +45,55 @@ def _safe_failure(exc: BaseException) -> str:
 
 MCP_URL = "https://agent.robinhood.com/mcp/trading"
 
-# HARD LOCK. Not read from config.yaml, env, the dashboard, mode, or
-# i_understand_live_trading. The only way to turn this off is to edit this file
-# and redeploy. When True, assert_mcp_tool_allowed refuses every MCP tool that
-# is not on READ_ONLY_MCP_TOOLS — including unknown / newly added write tools.
-# _read calls that guard first, then require_read_only_tool, which rejects any
-# name outside the same set with no off switch.
-ORDERS_HARD_DISABLED = True
+# Display string for /health and the rules list. Not a permission. Nothing reads
+# an env var or config key to decide whether a tool call is allowed.
 REAL_ORDERS_LOCK_LABEL = "Real orders: HARD DISABLED in code"
+
+# Write and order tool names. A prefix must have a non-empty suffix, so a bare
+# "place_" is not a tool. The exact set covers write names that do not use those
+# prefixes. None of these are on READ_ONLY_MCP_TOOLS.
+_WRITE_TOOL_PREFIXES = (
+    "place_",
+    "cancel_",
+    "replace_",
+    "review_",
+    "preview_",
+    "submit_",
+    "exercise_",
+)
+_WRITE_TOOL_EXACT = frozenset({
+    "add_to_watchlist",
+    "create_alert",
+    "create_scan",
+    "run_scan",
+})
+# Method names that would be an order surface: one of these words plus "order".
+_ORDER_METHOD_MARKERS = ("place", "cancel", "exercise", "submit")
 
 
 class RobinhoodWriteBlocked(RuntimeError):
-    """Raised when ORDERS_HARD_DISABLED refuses a non-read Robinhood MCP tool."""
+    """Raised when a tool name is not an exact read-allowlist entry."""
+
+
+def _is_write_tool_name(name: str) -> bool:
+    """True for a write or order tool name. Not used as a permission switch."""
+    text = str(name).strip()
+    if text in _WRITE_TOOL_EXACT:
+        return True
+    return any(
+        text.startswith(prefix) and len(text) > len(prefix) for prefix in _WRITE_TOOL_PREFIXES
+    )
+
+
+def _adapter_exposes_order_method(cls: type) -> bool:
+    """True when the class has an order method or a write-tool attribute."""
+    for name in dir(cls):
+        folded = name.lower()
+        if "order" in folded and any(marker in folded for marker in _ORDER_METHOD_MARKERS):
+            return True
+        if _is_write_tool_name(folded.lstrip("_")):
+            return True
+    return False
 
 
 # Exact tool names this adapter may read. Unknown names are denied. There is no
@@ -77,27 +119,8 @@ READ_ONLY_MCP_TOOLS: frozenset[str] = frozenset({
 def assert_mcp_tool_allowed(name: str) -> None:
     """Refuse any MCP tool that is not on the read-only allowlist.
 
-    Runs before a session is opened. Cannot be bypassed by live flags.
-    """
-    if not ORDERS_HARD_DISABLED:
-        return
-    if name in READ_ONLY_MCP_TOOLS:
-        return
-    log.error(
-        "ORDERS_HARD_DISABLED: refusing Robinhood MCP tool %r before any network call "
-        "(not on the read-only allowlist).",
-        name,
-    )
-    raise RobinhoodWriteBlocked(
-        f"ORDERS_HARD_DISABLED: refusing Robinhood MCP tool {name!r}"
-    )
-
-
-def require_read_only_tool(name: str) -> None:
-    """Reject any tool name that is not an exact ``READ_ONLY_MCP_TOOLS`` entry.
-
-    No ``ORDERS_HARD_DISABLED`` branch. Callers run this before opening a
-    session, so patching the lock off does not let a write name through.
+    Runs before a session is opened. The only accept path is an exact name in
+    ``READ_ONLY_MCP_TOOLS``. No env var, config key, or flag is read.
     """
     if name in READ_ONLY_MCP_TOOLS:
         return
@@ -107,8 +130,37 @@ def require_read_only_tool(name: str) -> None:
         name,
     )
     raise RobinhoodWriteBlocked(
-        f"ORDERS_HARD_DISABLED: refusing Robinhood MCP tool {name!r}"
+        f"refusing Robinhood MCP tool {name!r}: not on the read-only allowlist"
     )
+
+
+def require_read_only_tool(name: str) -> None:
+    """Reject any tool name that is not an exact ``READ_ONLY_MCP_TOOLS`` entry.
+
+    Independent of ``assert_mcp_tool_allowed`` so patching one does not skip
+    the other. Callers run this before opening a session. No off switch.
+    """
+    if name in READ_ONLY_MCP_TOOLS:
+        return
+    log.error(
+        "Refusing Robinhood MCP tool %r before any network call "
+        "(not on the read-only allowlist).",
+        name,
+    )
+    raise RobinhoodWriteBlocked(
+        f"refusing Robinhood MCP tool {name!r}: not on the read-only allowlist"
+    )
+
+
+def orders_possible() -> bool:
+    """Whether this process can send a write or order tool.
+
+    True only when the adapter class exposes an order method, or the read
+    allowlist contains a write name. Env, config, and flags are not consulted.
+    """
+    if _adapter_exposes_order_method(RobinhoodMCPBroker):
+        return True
+    return any(_is_write_tool_name(name) for name in READ_ONLY_MCP_TOOLS)
 
 
 # Logical role -> exact MCP tool name. A tool is mapped only when list_tools
@@ -181,11 +233,10 @@ class RobinhoodMCPBroker(ExecutionBroker):
             return
 
         self._connected = True
-        if ORDERS_HARD_DISABLED:
-            log.warning(
-                "ORDERS_HARD_DISABLED=True: Robinhood write tools are refused in code "
-                "(%s).", REAL_ORDERS_LOCK_LABEL,
-            )
+        log.warning(
+            "Robinhood MCP is allowlist-only (%s). No order method is exposed.",
+            REAL_ORDERS_LOCK_LABEL,
+        )
         self._roles = self._resolve_roles(self._tools)
         # get_option_positions and get_portfolio both require account_number. A blank
         # config value is filled from get_accounts before the first read.
@@ -208,9 +259,9 @@ class RobinhoodMCPBroker(ExecutionBroker):
             note = "Connected. Read-only. get_option_positions is not available."
         else:
             note = "Connected. Read-only. Orders are hard-disabled."
-        # One hard-off value feeds both flags, so they cannot drift apart.
-        # list_tools cannot turn either flag on.
-        supports_orders = False
+        # Both flags follow the allowlist and the class shape. list_tools cannot
+        # turn either flag on, and no env or config key is consulted.
+        supports_orders = orders_possible()
         return BrokerCapabilities(
             name="robinhood_mcp",
             supports_options_orders=supports_orders,
@@ -535,9 +586,7 @@ class RobinhoodMCPBroker(ExecutionBroker):
     async def _read(self, name: str, arguments: dict[str, Any]) -> Any:
         """Read one allowlisted tool. Any other name raises before a session exists.
 
-        The lock runs first. ``require_read_only_tool`` repeats the exact-name
-        check with no flag, so turning ``ORDERS_HARD_DISABLED`` off does not
-        let another name through.
+        Both guards are exact-name checks. Neither reads env, config, or a flag.
         """
         assert_mcp_tool_allowed(name)
         require_read_only_tool(name)

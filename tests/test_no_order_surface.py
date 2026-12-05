@@ -19,6 +19,7 @@ from agentic.brokers.robinhood_mcp import (
     RobinhoodMCPBroker,
     RobinhoodWriteBlocked,
     assert_mcp_tool_allowed,
+    orders_possible,
 )
 from agentic.config import Settings
 
@@ -507,18 +508,64 @@ def test_read_allowlist_is_exact_and_has_no_off_switch():
         if isinstance(item, ast.AsyncFunctionDef) and item.name == "_read"
     ]
     assert len(methods) == 1
-    names = [node.id for node in ast.walk(methods[0]) if isinstance(node, ast.Name)]
-    assert "ORDERS_HARD_DISABLED" not in names
-    assert "assert_mcp_tool_allowed" in names
-    assert "require_read_only_tool" in names
+    first_calls = []
+    for stmt in methods[0].body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+        ):
+            first_calls.append(stmt.value.func.id)
+            continue
+        break
+    assert first_calls[:2] == ["assert_mcp_tool_allowed", "require_read_only_tool"]
     guards = [
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "require_read_only_tool"
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"assert_mcp_tool_allowed", "require_read_only_tool"}
     ]
-    assert len(guards) == 1
-    guard_names = [node.id for node in ast.walk(guards[0]) if isinstance(node, ast.Name)]
-    assert "ORDERS_HARD_DISABLED" not in guard_names
-    assert "READ_ONLY_MCP_TOOLS" in guard_names
+    assert len(guards) == 2
+    for guard in guards:
+        _assert_allowlist_only_guard(guard)
+    assert orders_possible() is False
+
+
+_PERMISSION_FLAGS = frozenset({"ORDERS_HARD_DISABLED", "REAL_ORDERS"})
+
+
+def _assert_allowlist_only_guard(fn: ast.FunctionDef) -> None:
+    """The guard accepts only an exact allowlist hit, then raises. No flag, no env."""
+    names = [node.id for node in ast.walk(fn) if isinstance(node, ast.Name)]
+    assert _PERMISSION_FLAGS.isdisjoint(names)
+    assert "READ_ONLY_MCP_TOOLS" in names
+    assert any(isinstance(node, ast.Raise) for node in ast.walk(fn))
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Attribute) and node.attr in {"environ", "getenv"}:
+            raise AssertionError(f"{fn.name} reads {node.attr}")
+        if isinstance(node, ast.Constant) and node.value in _PERMISSION_FLAGS:
+            raise AssertionError(f"{fn.name} names {node.value}")
+    for stmt in fn.body:
+        if isinstance(stmt, ast.Return):
+            raise AssertionError(f"{fn.name} returns before the allowlist check")
+        if isinstance(stmt, ast.If):
+            test_names = [node.id for node in ast.walk(stmt.test) if isinstance(node, ast.Name)]
+            assert "READ_ONLY_MCP_TOOLS" in test_names
+
+
+def test_src_has_no_orders_permission_flag():
+    """No source name or string can read the old flags to grant a write."""
+    offenders: list[str] = []
+    for path in sorted(_SRC.rglob("*.py")):
+        rel = path.relative_to(_SRC.parents[0]).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in _PERMISSION_FLAGS:
+                offenders.append(f"{rel}:{node.lineno} name {node.id}")
+            elif isinstance(node, ast.Constant) and node.value in _PERMISSION_FLAGS:
+                offenders.append(f"{rel}:{node.lineno} literal {node.value!r}")
+    assert offenders == []
 
 
 def test_adapter_public_methods_are_the_read_list():

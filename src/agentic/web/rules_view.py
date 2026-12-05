@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..brokers.robinhood_mcp import ORDERS_HARD_DISABLED, REAL_ORDERS_LOCK_LABEL
+from ..brokers.robinhood_mcp import REAL_ORDERS_LOCK_LABEL, orders_possible
 from ..config import Settings
 
 
@@ -37,11 +37,11 @@ def describe_active_rules(
     def add(group: str, name: str, value: str, detail: str = "") -> None:
         rows.append({"group": group, "name": name, "value": value, "detail": detail})
 
-    if ORDERS_HARD_DISABLED:
+    if not orders_possible():
         add("Mode", "Real orders", "HARD DISABLED in code",
-            f"{REAL_ORDERS_LOCK_LABEL}. Hard-coded in the Robinhood MCP client. "
-            "Cannot be turned off by config.yaml, env, the dashboard, mode: live, "
-            "or i_understand_live_trading.")
+            f"{REAL_ORDERS_LOCK_LABEL}. The Robinhood client exposes no order method, "
+            "and the only names it can send are the read-only allowlist. "
+            "No env var, config key, or flag can turn that off.")
     add("Mode", "Broker", s.broker, f"Fallback: {s.broker_fallback or 'none'}.")
     add("Mode", "Market data", s.market_data,
         "Robinhood quotes are treated as real-time. Alpaca needs feed=opra for live entry.")

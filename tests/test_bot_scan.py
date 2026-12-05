@@ -9,7 +9,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from agentic.brokers.robinhood_mcp import ORDERS_HARD_DISABLED
 from agentic.config import Settings
 from agentic.domain.enums import AuditEventType
 from agentic.domain.models import utcnow
@@ -438,7 +437,7 @@ def test_new_bot_responses_have_no_account_field(tmp_path, monkeypatch):
     assert "X-Test-Key" not in responses[-2].text
     health = responses[-1].json()
     assert health["orders_hard_disabled"] is True
-    assert health["orders_hard_disabled"] is ORDERS_HARD_DISABLED
+    assert health["orders_possible"] is False
 
 
 def test_get_health_keeps_public_health_and_the_order_lock(tmp_path, monkeypatch):
@@ -457,6 +456,7 @@ def test_get_health_keeps_public_health_and_the_order_lock(tmp_path, monkeypatch
     assert status.status_code == 200, status.text
     body = status.json()
     assert body["orders_hard_disabled"] is True
+    assert body["orders_possible"] is False
     assert body["enabled"] is True
     assert body["paused"] is False
     assert body["watchlist_count"] == 1

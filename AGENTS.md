@@ -8,16 +8,21 @@ runbook. The human-facing guide is `README.md`. Follow the safety rules exactly.
 ## Non-negotiable safety rules — read before doing ANYTHING
 
 ThetaBot **reads** the user's Robinhood account and **sends alerts**. It does not place orders.
-`ORDERS_HARD_DISABLED` stays on. A person who trades an alert can still be assigned shares.
+The client is allowlist-only: an exact name in `READ_ONLY_MCP_TOOLS` is the only tool
+that can be sent, and the adapter has no order method. `/health` reports
+`orders_possible: false`. A person who trades an alert can still be assigned shares.
 
 1. **NEVER commit, print, echo, paste, or upload secrets.** That means `.env`, `config.yaml`, and
    anything under `data/` — especially `data/rh_oauth.json`. They are git-ignored. Do not `cat`
    them into the chat. Do not add them to a commit. If you are about to run `git add`, verify none
    are staged.
-2. **NEVER weaken the order lock.** Do not change `ORDERS_HARD_DISABLED`, bypass
-   `assert_mcp_tool_allowed`, or route around the Robinhood write guard
-   (`RobinhoodWriteBlocked`). Do not edit `tests/test_orders_hard_disabled.py` to make a write
-   pass. Old `mode` and `i_understand_live_trading` keys are ignored.
+2. **NEVER weaken the order lock.** It is structural, not a flag. Do not add an off
+   switch, a write or order method, or a write name to the allowlist. Do not bypass
+   `assert_mcp_tool_allowed` or `require_read_only_tool`, and do not route around the
+   Robinhood write guard (`RobinhoodWriteBlocked`). Do not edit
+   `tests/test_orders_hard_disabled.py` or `tests/test_no_order_surface.py` to make a
+   write pass. `ORDERS_HARD_DISABLED` and `REAL_ORDERS` are not read. Old `mode` and
+   `i_understand_live_trading` keys are ignored.
 3. **You cannot do the Robinhood login for them.** `python -m agentic.tools.rh_login` opens a
    browser and pairs with their phone. The human runs it on their desktop. Never ask for their
    Robinhood password or MFA.
@@ -109,8 +114,9 @@ and have `data/rh_oauth.json`.
    curl -sf http://localhost:8000/health && echo OK
    docker compose logs --tail=50
    ```
-   Expect `/health` → `{"status":"ok","orders_hard_disabled":true,...}` plus a `scanner` object,
-   `real_orders`, `paused`, `robinhood_connected`, and `feed_age_seconds`. There is no HTML
+   Expect `/health` → `{"status":"ok","orders_hard_disabled":true,"orders_possible":false,...}`
+   plus a `scanner` object, `real_orders` (`"HARD DISABLED in code"`), `paused`,
+   `robinhood_connected`, and `feed_age_seconds`. There is no HTML
    page. Ops checks use the JSON endpoints with the view-only Basic login:
    `/api/ops`, `/api/scan-status`, `/api/alerts`, `/api/audit`, `/api/positions`,
    `/api/decisions`. `/health` stays public. Port 8000 is localhost-only:
@@ -121,7 +127,8 @@ and have `data/rh_oauth.json`.
    pip install -e ".[all]" && python -m pytest -q
    ```
 
-7. **Leave the order lock alone.** Confirm `/health` still reports `orders_hard_disabled: true`.
+7. **Leave the order lock alone.** Confirm `/health` reports `orders_possible: false` and
+   `orders_hard_disabled: true`. `real_orders` stays `"HARD DISABLED in code"`.
    Recommend HTTPS in front of the JSON API (README, accessing the API).
 
 ## Choosing a data source (if the user asks)

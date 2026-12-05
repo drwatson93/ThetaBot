@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from agentic.brokers.robinhood_mcp import ORDERS_HARD_DISABLED, RobinhoodMCPBroker
+from agentic.brokers.robinhood_mcp import RobinhoodMCPBroker, orders_possible
 from agentic.config import Settings, load_config
 from agentic.cutover import (
     LEGACY_TABLES,
@@ -343,7 +343,7 @@ def test_import_graph_has_no_order_path_and_old_config_starts(tmp_path, monkeypa
         assert banned not in imported
         assert not any(name == banned or name.startswith(banned + ".") for name in imported)
 
-    assert ORDERS_HARD_DISABLED is True
+    assert orders_possible() is False
     assert RobinhoodMCPBroker is not None
 
     secret = tmp_path / "old.yaml"
@@ -383,4 +383,5 @@ def test_import_graph_has_no_order_path_and_old_config_starts(tmp_path, monkeypa
     assert health.status_code == 200
     body = health.json()
     assert body["orders_hard_disabled"] is True
+    assert body["orders_possible"] is False
     assert body["real_orders"] == "HARD DISABLED in code"

@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from ..brokers.robinhood_mcp import ORDERS_HARD_DISABLED, REAL_ORDERS_LOCK_LABEL
+from ..brokers.robinhood_mcp import REAL_ORDERS_LOCK_LABEL, orders_possible
 from ..domain.models import utcnow
 
 # Keys copied from the paper-practice snapshot. Anything else (balances, tokens) stays out.
@@ -81,14 +81,19 @@ def scanner_status(deps: Any, now: datetime | None = None) -> dict[str, Any]:
 
 def build_health(deps: Any, now: datetime | None = None) -> dict[str, Any]:
     """The /health body. Always meant to be served with HTTP 200 when the app is up."""
+    # Same structural fact for every order field. orders_possible() is true only
+    # when the adapter exposes an order method or the allowlist has a write name.
+    # The two compat fields keep their existing names and types.
+    possible = orders_possible()
     body: dict[str, Any] = {
         "status": "ok",
         "paused": bool(deps.killswitch.is_paused()),
-        "orders_hard_disabled": ORDERS_HARD_DISABLED,
+        "orders_hard_disabled": not possible,
+        "orders_possible": possible,
         "scanner": scanner_status(deps, now),
         "feed_age_seconds": feed_age_seconds(getattr(deps, "scanner", None), now),
     }
-    if ORDERS_HARD_DISABLED:
+    if not possible:
         body["real_orders"] = "HARD DISABLED in code"
         body["real_orders_lock"] = REAL_ORDERS_LOCK_LABEL
     practice = getattr(deps, "practice", None) or {}

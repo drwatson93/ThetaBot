@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from ..brokers.robinhood_mcp import ORDERS_HARD_DISABLED
+from ..brokers.robinhood_mcp import orders_possible
 from ..config import get_secret
 from ..domain.enums import AuditEventType
 from ..store.alerts import AlertStore
@@ -397,6 +397,7 @@ def get_scan_status(deps: Any) -> dict[str, Any]:
     snap = scanner_status(deps)
     scanner = getattr(deps, "scanner", None)
     paused = bool(deps.killswitch.is_paused())
+    possible = orders_possible()
     return _public({
         "enabled": bool(deps.settings.entry.enabled),
         "paused": paused,
@@ -412,7 +413,8 @@ def get_scan_status(deps: Any) -> dict[str, Any]:
         ),
         "last_skips": list(getattr(scanner, "last_skips", []) or []) if scanner is not None else [],
         "feed_age_seconds": feed_age_seconds(scanner) if scanner is not None else None,
-        "orders_hard_disabled": ORDERS_HARD_DISABLED,
+        "orders_hard_disabled": not possible,
+        "orders_possible": possible,
     })
 
 

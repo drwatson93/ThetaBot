@@ -1,6 +1,7 @@
-"""Hard-coded Robinhood write lock: no MCP write tool may hit the network."""
+"""Allowlist-only Robinhood client: no MCP write tool may hit the network."""
 from __future__ import annotations
 
+import importlib
 from contextlib import asynccontextmanager
 
 import pytest
@@ -8,12 +9,12 @@ from fastapi.testclient import TestClient
 
 from tests.fakes import PaperBroker
 from agentic.brokers.robinhood_mcp import (
-    ORDERS_HARD_DISABLED,
     READ_ONLY_MCP_TOOLS,
     REAL_ORDERS_LOCK_LABEL,
     RobinhoodMCPBroker,
     RobinhoodWriteBlocked,
     assert_mcp_tool_allowed,
+    orders_possible,
 )
 from agentic.config import Settings
 from agentic.domain.enums import OrderStatus
@@ -85,17 +86,86 @@ def _live_broker() -> RobinhoodMCPBroker:
     return b
 
 
-def test_constant_is_true_and_not_env_driven(monkeypatch):
+def test_allowlist_ignores_env_without_reload(monkeypatch):
     monkeypatch.setenv("ORDERS_HARD_DISABLED", "false")
+    monkeypatch.setenv("REAL_ORDERS", "true")
     monkeypatch.setenv("i_understand_live_trading", "true")
     monkeypatch.setenv("MODE", "live")
-    assert ORDERS_HARD_DISABLED is True
+    assert orders_possible() is False
     assert REAL_ORDERS_LOCK_LABEL == "Real orders: HARD DISABLED in code"
     for name in WRITE_TOOLS:
         with pytest.raises(RobinhoodWriteBlocked):
             assert_mcp_tool_allowed(name)
     assert_mcp_tool_allowed("get_option_chains")
     assert_mcp_tool_allowed("get_accounts")
+
+
+_ORDER_METHOD_MARKERS = ("place", "cancel", "exercise", "submit")
+
+
+def test_adapter_class_has_no_order_method():
+    """No attribute whose name contains place/cancel/exercise/submit and order."""
+    found = []
+    for name in dir(RobinhoodMCPBroker):
+        folded = name.lower()
+        if "order" in folded and any(marker in folded for marker in _ORDER_METHOD_MARKERS):
+            found.append(name)
+    assert found == []
+    assert orders_possible() is False
+
+
+@pytest.mark.asyncio
+async def test_env_reload_still_cannot_call_a_write_or_flip_health(monkeypatch, tmp_path):
+    """ORDERS_HARD_DISABLED=false and REAL_ORDERS=true do nothing, even after reload."""
+    import agentic.brokers.robinhood_mcp as rh
+    import agentic.web.health as health
+
+    monkeypatch.setenv("ORDERS_HARD_DISABLED", "false")
+    monkeypatch.setenv("REAL_ORDERS", "true")
+    saved_rh = dict(rh.__dict__)
+    saved_health = dict(health.__dict__)
+    importlib.reload(rh)
+    importlib.reload(health)
+    try:
+        assert not hasattr(rh, "ORDERS_HARD_DISABLED")
+        assert rh.orders_possible() is False
+        sessions = {"n": 0}
+
+        @asynccontextmanager
+        async def forbidden_session():
+            sessions["n"] += 1
+            raise AssertionError("Robinhood MCP session must not open for a write tool")
+            yield  # pragma: no cover
+
+        broker = rh.RobinhoodMCPBroker(account_number="LIVE-ACCT", settings=_live_settings())
+        monkeypatch.setattr(broker, "_session", forbidden_session)
+        for name in WRITE_TOOLS:
+            with pytest.raises(rh.RobinhoodWriteBlocked):
+                await broker._call_tool(name, {"account_number": "LIVE-ACCT"})
+        assert sessions["n"] == 0
+
+        db = Database(tmp_path / "env-lock.db")
+        audit = AuditStore(db)
+        deps = WebDeps(
+            settings=_live_settings(), signals=SignalStore(db),
+            killswitch=KillSwitch(db, audit), approval_gate=None, audit=audit,
+            positions=PositionStore(db), orders=OrderStore(db), decisions=DecisionStore(db),
+        )
+        body = health.build_health(deps)
+        route = TestClient(create_app(deps)).get("/health").json()
+        for payload in (body, route):
+            assert payload["orders_possible"] is False
+            assert payload["orders_hard_disabled"] is True
+            # Same string type the ops checks already read. It is not a live-orders flag.
+            assert payload["real_orders"] == "HARD DISABLED in code"
+            assert payload["real_orders"] is not True
+    finally:
+        # Reload swaps classes in the live modules. Put the original objects
+        # back so later tests still catch RobinhoodWriteBlocked.
+        rh.__dict__.clear()
+        rh.__dict__.update(saved_rh)
+        health.__dict__.clear()
+        health.__dict__.update(saved_health)
 
 
 @pytest.mark.asyncio
@@ -226,6 +296,8 @@ def test_health_and_rules_surface_the_lock(tmp_path):
         positions=PositionStore(db), orders=OrderStore(db), decisions=DecisionStore(db),
     )
     body = TestClient(create_app(deps)).get("/health").json()
+    assert body["orders_possible"] is False
+    assert body["orders_hard_disabled"] is True
     assert body["real_orders"] == "HARD DISABLED in code"
     assert body["real_orders_lock"] == "Real orders: HARD DISABLED in code"
     rows = describe_active_rules(settings)
@@ -237,7 +309,7 @@ def test_health_and_rules_surface_the_lock(tmp_path):
 @pytest.mark.asyncio
 async def test_paper_runtime_still_blocks_writes(monkeypatch):
     """Paper settings still build market data, and a write still hits the real lock."""
-    assert ORDERS_HARD_DISABLED is True
+    assert orders_possible() is False
     settings = Settings(mode="paper")
     md = build_market_data(settings, PaperBroker(seed_positions=[]))
     assert md is not None
